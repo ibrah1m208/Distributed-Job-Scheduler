@@ -1,0 +1,225 @@
+/*
+ * proto.h — Shared wire protocol for scheduler, worker and client.
+ *
+ * Everything all three programs need (message types, payload structs,
+ * job/worker state enums, global limits) lives here — do not duplicate.
+ *
+ * Wire format: every message = msg_header_t followed by `len` bytes of payload.
+ * All multi-byte integer fields are sent in NETWORK byte order (htonl/htons).
+ */
+#ifndef COMMON_PROTO_H
+#define COMMON_PROTO_H
+
+#include <stdint.h>
+
+/* ------------------------------------------------------------------ */
+/* Global constants                                                    */
+/* ------------------------------------------------------------------ */
+#define PROTO_MAGIC              0x44434331u   /* "DCC1" — sanity check on every header */
+#define PROTO_MAX_PAYLOAD        (1u << 20)    /* 1 MB cap per message (binary chunks go in pieces) */
+
+#define DEFAULT_DISCOVERY_PORT   9999
+#define USERNAME_MAX_LEN         31            /* 1..31 chars: [A-Za-z0-9_.-] */
+#define PATH_MAX_LEN             256
+#define REASON_MAX_LEN           128
+
+#define JOB_QUEUE_CAPACITY       1024          /* Section 4A: bounded queue */
+#define JOB_MAX_ATTEMPTS         3             /* Section 4C: retry limit (constant, not a flag) */
+
+#define HEARTBEAT_INTERVAL_SEC   2             /* Section 4C */
+#define HEARTBEAT_SUSPECT_MISSES 1
+#define HEARTBEAT_DEAD_MISSES    3
+
+#define LOG_BUFFER_BYTES         (64 * 1024)   /* Section 6: per-job ring buffer */
+
+/* ------------------------------------------------------------------ */
+/* Scheduling algorithm (CLI arg of ./scheduler)                       */
+/* ------------------------------------------------------------------ */
+typedef enum {
+    ALGO_FIFO = 0,
+    ALGO_PRIORITY = 1,
+} sched_algo_t;
+
+/* ------------------------------------------------------------------ */
+/* Job states — design for the FULL lifecycle now (spec: "State Machines") */
+/* ------------------------------------------------------------------ */
+typedef enum {
+    JOB_QUEUED = 0,
+    JOB_RUNNING,
+    JOB_COMPLETED,
+    JOB_FAILED,
+    JOB_CANCELLED,
+    JOB_WAITING,          /* Section 8: blocked on dependencies   */
+    JOB_LOST,             /* Section 4C: transient, worker died   */
+    JOB_FAILED_PERMANENT, /* Section 4C: exceeded JOB_MAX_ATTEMPTS */
+} job_state_t;
+
+/* ------------------------------------------------------------------ */
+/* Worker states                                                       */
+/* ------------------------------------------------------------------ */
+typedef enum {
+    WORKER_ALIVE = 0,
+    WORKER_SUSPECTED,
+    WORKER_DEAD,
+    WORKER_DRAINING,
+} worker_state_t;
+
+/* ------------------------------------------------------------------ */
+/* Message types                                                       */
+/* Group them by direction so it's obvious who sends what.             */
+/* ------------------------------------------------------------------ */
+typedef enum {
+    /* --- Handshake (first message on any new TCP connection) --- */
+    MSG_HELLO_CLIENT      = 1,   /* client -> sched : msg_login_t            */
+    MSG_HELLO_WORKER      = 2,   /* worker -> sched : msg_worker_register_t  */
+    MSG_LOGIN_ACK         = 3,   /* sched  -> client: (empty)                */
+    MSG_REGISTER_ACK      = 4,   /* sched  -> worker: msg_register_ack_t     */
+
+    /* --- Client requests --- */
+    MSG_SUBMIT            = 10,  /* client -> sched : msg_submit_t           */
+    MSG_SUBMIT_RESP       = 11,  /* sched  -> client: msg_submit_resp_t      */
+    MSG_STATUS_REQ        = 12,  /* client -> sched : msg_job_ref_t          */
+    MSG_NODES_REQ         = 13,  /* client -> sched : (empty)                */
+    MSG_LOGS_REQ          = 14,  /* client -> sched : msg_logs_req_t         */
+    MSG_CANCEL_REQ        = 15,  /* client -> sched : msg_job_ref_t          */
+    MSG_LOGS_DETACH       = 16,  /* client -> sched : (empty) Ctrl+C in -f   */
+    MSG_TEXT_RESP         = 17,  /* sched  -> client: preformatted text reply */
+    MSG_EVENT             = 18,  /* sched  -> client: "[Event] ..." line      */
+    MSG_LOG_CHUNK         = 19,  /* sched  -> client: raw job output bytes    */
+    /* TODO (M3/M4): MSG_MIGRATE_REQ, MSG_CRONS_REQ, MSG_CANCEL_CRON_REQ */
+
+    /* --- Worker <-> scheduler --- */
+    MSG_HEARTBEAT         = 30,  /* worker -> sched : msg_heartbeat_t        */
+    MSG_JOB_ASSIGN        = 31,  /* sched  -> worker: msg_job_assign_t       */
+    MSG_JOB_BINARY_CHUNK  = 32,  /* sched  -> worker: raw bytes              */
+    MSG_JOB_OUTPUT        = 33,  /* worker -> sched : msg_job_output_t + data */
+    MSG_JOB_FINISHED      = 34,  /* worker -> sched : msg_job_finished_t     */
+    MSG_JOB_KILL          = 35,  /* sched  -> worker: msg_job_ref_t          */
+    /* TODO (M2+): MSG_DRAIN, checkpoint messages, cache messages */
+
+    MSG_ERROR             = 99,  /* either way: msg_error_t                  */
+} msg_type_t;
+
+/* ------------------------------------------------------------------ */
+/* Header                                                              */
+/* ------------------------------------------------------------------ */
+typedef struct __attribute__((packed)) {
+    uint32_t magic;     /* PROTO_MAGIC                 */
+    uint16_t type;      /* msg_type_t                  */
+    uint16_t reserved;  /* 0 for now                   */
+    uint32_t len;       /* payload length in bytes     */
+} msg_header_t;
+
+/* ------------------------------------------------------------------ */
+/* Payloads (Milestone 1 set — extend as you go)                       */
+/* ------------------------------------------------------------------ */
+typedef struct __attribute__((packed)) {
+    char username[USERNAME_MAX_LEN + 1];
+} msg_login_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t cores;
+    uint32_t ram_mb;
+    uint32_t gpus;
+} msg_worker_register_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t worker_id;
+} msg_register_ack_t;
+
+typedef struct __attribute__((packed)) {
+    char     binary[PATH_MAX_LEN];
+    uint32_t cores;
+    uint32_t ram_mb;
+    uint32_t time_sec;
+    uint32_t prio;       /* 1..3 */
+    uint32_t gpus;
+    /* TODO (M3): depends_on, group, preemptible, every */
+} msg_submit_t;
+
+typedef struct __attribute__((packed)) {
+    int32_t  status;     /* 0 = OK, else error code (e.g. QUEUE_FULL) */
+    uint32_t job_id;
+} msg_submit_resp_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t job_id;
+} msg_job_ref_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t job_id;
+    uint8_t  follow;     /* 1 = logs -f */
+} msg_logs_req_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t cpu_load_pct;   /* 0..100 (Section 4D) */
+    uint32_t running_jobs;
+    /* TODO (M2): per-job telemetry (Section 5D) */
+} msg_heartbeat_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t job_id;
+    uint32_t attempt;
+    char     binary[PATH_MAX_LEN];
+    uint8_t  is_path_cmd;    /* 1 = bare command in PATH, no transfer */
+    uint64_t binary_size;    /* bytes that follow in MSG_JOB_BINARY_CHUNKs */
+    uint32_t ram_mb;
+    uint32_t time_sec;
+} msg_job_assign_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t job_id;
+    uint8_t  stream;         /* 1 = stdout, 2 = stderr */
+    /* followed by raw output bytes */
+} msg_job_output_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t job_id;
+    int32_t  exit_code;
+    int32_t  term_signal;
+    char     reason[REASON_MAX_LEN];
+} msg_job_finished_t;
+
+typedef enum {
+    ERR_NONE = 0,
+    ERR_QUEUE_FULL,
+    ERR_BAD_REQUEST,
+    ERR_NO_SUCH_JOB,
+    ERR_NOT_OWNER,
+} proto_err_t;
+
+typedef struct __attribute__((packed)) {
+    int32_t code;            /* proto_err_t */
+    char    msg[REASON_MAX_LEN];
+} msg_error_t;
+
+/* ------------------------------------------------------------------ */
+/* Pretty-printers                                                     */
+/* ------------------------------------------------------------------ */
+static inline const char *job_state_str(job_state_t s)
+{
+    switch (s) {
+    case JOB_QUEUED:           return "QUEUED";
+    case JOB_RUNNING:          return "RUNNING";
+    case JOB_COMPLETED:        return "COMPLETED";
+    case JOB_FAILED:           return "FAILED";
+    case JOB_CANCELLED:        return "CANCELLED";
+    case JOB_WAITING:          return "WAITING";
+    case JOB_LOST:             return "LOST";
+    case JOB_FAILED_PERMANENT: return "FAILED_PERMANENT";
+    }
+    return "UNKNOWN";
+}
+
+static inline const char *worker_state_str(worker_state_t s)
+{
+    switch (s) {
+    case WORKER_ALIVE:     return "ALIVE";
+    case WORKER_SUSPECTED: return "SUSPECTED";
+    case WORKER_DEAD:      return "DEAD";
+    case WORKER_DRAINING:  return "DRAINING";
+    }
+    return "UNKNOWN";
+}
+
+#endif /* COMMON_PROTO_H */
