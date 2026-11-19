@@ -1,11 +1,11 @@
-CC ?= gcc
-CFLAGS ?= -Wall -Wextra -pedantic -std=gnu11 -g -pthread
-CFLAGS += -Iinclude -Iinclude/common -Iinclude/scheduler -Iinclude/worker -Iinclude/client
-CFLAGS += -MMD -MP
+CC      = gcc
+CFLAGS  ?= -Wall -Wextra -pedantic -std=gnu11 -g -pthread
+CFLAGS  += -Iinclude
+CFLAGS  += -MMD -MP
 LDFLAGS ?= -pthread
 
 # Output binaries
-BIN_DIR = .
+BIN_DIR       = .
 SCHEDULER_BIN = $(BIN_DIR)/scheduler
 WORKER_BIN    = $(BIN_DIR)/worker
 CLIENT_BIN    = $(BIN_DIR)/client
@@ -63,44 +63,44 @@ CLIENT_SRCS = \
 	src/client/login.c \
 	src/client/main.c
 
-# Objects
-SCHEDULER_OBJS = $(patsubst src/%.c, $(OBJ_DIR)/\%.o, $(SCHEDULER_SRCS))
-WORKER_OBJS    = $(patsubst src/%.c, $(OBJ_DIR)/\%.o, $(WORKER_SRCS))
-CLIENT_OBJS    = $(patsubst src/%.c, $(OBJ_DIR)/\%.o, $(CLIENT_SRCS))
+# Objects: src/foo/bar.c -> obj/foo/bar.o
+SCHEDULER_OBJS = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SCHEDULER_SRCS))
+WORKER_OBJS    = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(WORKER_SRCS))
+CLIENT_OBJS    = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(CLIENT_SRCS))
 
-ALL_OBJS = $(sort$(SCHEDULER_OBJS) $(WORKER_OBJS)$(CLIENT_OBJS))
+ALL_OBJS = $(sort $(SCHEDULER_OBJS) $(WORKER_OBJS) $(CLIENT_OBJS))
 DEPS     = $(ALL_OBJS:.o=.d)
 
 .PHONY: all clean
 
-all: $(SCHEDULER_BIN) $(WORKER_BIN)$(CLIENT_BIN)
+all: $(SCHEDULER_BIN) $(WORKER_BIN) $(CLIENT_BIN)
 
 # Link Scheduler
-$(SCHEDULER_BIN):$(SCHEDULER_OBJS)
+$(SCHEDULER_BIN): $(SCHEDULER_OBJS)
 	@mkdir -p $(BIN_DIR)
-	$(CC)$(SCHEDULER_OBJS) -o $@ $(LDFLAGS)
+	$(CC) $(SCHEDULER_OBJS) -o $@ $(LDFLAGS)
 	@echo "Built $@"
 
 # Link Worker
-$(WORKER_BIN):$(WORKER_OBJS)
+$(WORKER_BIN): $(WORKER_OBJS)
 	@mkdir -p $(BIN_DIR)
-	$(CC)$(WORKER_OBJS) -o $@ $(LDFLAGS)
+	$(CC) $(WORKER_OBJS) -o $@ $(LDFLAGS)
 	@echo "Built $@"
 
 # Link Client
-$(CLIENT_BIN):$(CLIENT_OBJS)
+$(CLIENT_BIN): $(CLIENT_OBJS)
 	@mkdir -p $(BIN_DIR)
-	$(CC)$(CLIENT_OBJS) -o $@ $(LDFLAGS)
+	$(CC) $(CLIENT_OBJS) -o $@ $(LDFLAGS)
 	@echo "Built $@"
 
 # Compile C source files
 $(OBJ_DIR)/%.o: src/%.c
-	@mkdir -p $(dir$@)
-	$(CC)$(CFLAGS) -c $< -o$@
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
 
 # Include compiler-generated dependency files
 -include $(DEPS)
 
 clean:
-	rm -rf $(OBJ_DIR)$(SCHEDULER_BIN) $(WORKER_BIN)$(CLIENT_BIN)
+	rm -rf $(OBJ_DIR) $(SCHEDULER_BIN) $(WORKER_BIN) $(CLIENT_BIN)
 	@echo "Cleaned build artifacts."
