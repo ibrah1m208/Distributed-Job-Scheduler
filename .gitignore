@@ -1,0 +1,31 @@
+# Build output (from the Makefile)
+/obj/
+*.o
+*.d
+
+# Binaries. The leading "/" matters: a bare "scheduler" would also
+# ignore the src/scheduler/ and include/scheduler/ folders.
+/scheduler
+/worker
+/client
+
+# Test binaries
+/test_*
+tests/test_net
+*.out
+
+# Worker cache (Section 13): binaries the worker caches by hash
+/cache/
+
+# Debug / core dumps
+core
+core.*
+vgcore.*
+*.dSYM/
+
+# Editors and OS files
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
