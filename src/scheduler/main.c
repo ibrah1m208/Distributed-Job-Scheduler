@@ -16,6 +16,8 @@
 #include "scheduler/server.h"
 /* TODO (later): #include "scheduler/heartbeat.h", "scheduler/job_queue.h", ... */
 
+#include <errno.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,13 +29,19 @@ static void usage(const char *prog)
 }
 
 /* Parse a port in 1..65535. Returns 0 on success, -1 on garbage.
- * Use strtol + check endptr — atoi() silently accepts "80abc". */
+ * strtol + endptr check, since atoi() silently accepts "80abc". */
 static int parse_port(const char *s, uint16_t *out)
 {
-    /* TODO: char *end; errno = 0; long v = strtol(s, &end, 10);
-     *       reject if errno || *end || end == s || v < 1 || v > 65535 */
-    (void)s; (void)out;
-    return -1;
+    char *end;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+
+    /* Reject overflow, empty input, trailing junk, and out-of-range values. */
+    if (errno || end == s || *end || v < 1 || v > 65535)
+        return -1;
+
+    *out = (uint16_t)v;
+    return 0;
 }
 
 static int parse_args(int argc, char **argv, sched_config_t *cfg)
@@ -43,19 +51,30 @@ static int parse_args(int argc, char **argv, sched_config_t *cfg)
     if (argc < 3)
         return -1;
 
-    /* TODO:
-     *  1. parse_port(argv[1], &cfg->tcp_port)
-     *  2. argv[2]: "FIFO" -> ALGO_FIFO, "PRIORITY" -> ALGO_PRIORITY, else error
-     *  3. for (i = 3; i < argc; i++):
-     *        if (!strcmp(argv[i], "-discovery-port") && i + 1 < argc)
-     *            parse_port(argv[++i], &cfg->discovery_port)
-     *        else -> unknown flag, return -1
-     */
-    (void)argv; (void)parse_port;
-    return -1;
+    if (parse_port(argv[1], &cfg->tcp_port) < 0)
+        return -1;
+
+    if (strcmp(argv[2], "FIFO") == 0)
+        cfg->algo = ALGO_FIFO;
+    else if (strcmp(argv[2], "PRIORITY") == 0)
+        cfg->algo = ALGO_PRIORITY;
+    else
+        return -1;
+
+    /* Optional flags. */
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "-discovery-port") == 0 && i + 1 < argc) {
+            if (parse_port(argv[++i], &cfg->discovery_port) < 0)
+                return -1;
+        } else {
+            return -1;                  /* unknown flag or missing value */
+        }
+    }
+    return 0;
 }
 
-static void on_sigint(int sig)
+/* SIGINT (Ctrl+C) and SIGTERM (kill <pid>) both trigger a clean shutdown. */
+static void on_shutdown_signal(int sig)
 {
     (void)sig;
     server_stop();   /* only touches a sig_atomic_t + shutdown(): async-signal-safe */
@@ -71,35 +90,52 @@ int main(int argc, char **argv)
         usage(argv[0]);
         return EXIT_FAILURE;
     }
-    g_sched_cfg = cfg;
+    g_sched_cfg = cfg;                  /* set once before any thread starts; read-only after */
 
-    /* Use sigaction, not signal(), for portable semantics. */
+    /* sigaction, not signal(): signal()'s semantics vary across platforms. */
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_sigint;
+    sa.sa_handler = on_shutdown_signal;
+    sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    /* A dead client must not kill the scheduler on write. */
     signal(SIGPIPE, SIG_IGN);
 
-    if (server_init(&cfg) < 0)
+    /* Block SIGINT/SIGTERM before creating any thread. New threads inherit
+     * the mask, so only main (after unblocking) can receive them. */
+    sigset_t stop_sigs;
+    sigemptyset(&stop_sigs);
+    sigaddset(&stop_sigs, SIGINT);
+    sigaddset(&stop_sigs, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &stop_sigs, NULL);
+
+    if (server_init(&cfg) < 0)          /* server_init logs the reason */
         return EXIT_FAILURE;
     log_line(NULL, "Started on port %u. Algorithm: %s",
-             cfg.tcp_port, cfg.algo == ALGO_FIFO ? "FIFO" : "PRIORITY");
+             (unsigned)cfg.tcp_port, cfg.algo == ALGO_FIFO ? "FIFO" : "PRIORITY");
 
+    /* Non-fatal: clients can still connect via an explicit IP/port. */
     if (discovery_responder_start(cfg.discovery_port, cfg.tcp_port) < 0) {
-        /* Decide: fatal, or keep going (clients can still use the fallback)? */
-        log_line(NULL, "WARNING: discovery responder failed on UDP port %u", cfg.discovery_port);
+        log_line(NULL, "WARNING: discovery responder failed on UDP port %u",
+                 (unsigned)cfg.discovery_port);
     } else {
-        log_line(NULL, "Discovery responder listening on UDP port %u.", cfg.discovery_port);
+        log_line(NULL, "Discovery responder listening on UDP port %u.",
+                 (unsigned)cfg.discovery_port);
     }
 
-    /* TODO (Member 3 + you, later):
+    /* TODO (Member 3 + Member 2, later):
      *   worker_table_init();
      *   job_table_init(); job_queue_init(JOB_QUEUE_CAPACITY);
      *   heartbeat_monitor_start();      // 1 s ticker: SUSPECTED / DEAD
      *   scheduler_loop_start();         // Member 3: runs a pass at least once per second
      */
 
-    int rc = server_run();              /* blocks until SIGINT */
+    /* All threads started: let main receive SIGINT/SIGTERM from here on. */
+    pthread_sigmask(SIG_UNBLOCK, &stop_sigs, NULL);
+
+    int rc = server_run();              /* blocks until SIGINT/SIGTERM */
 
     discovery_responder_stop();
     log_line(NULL, "Shutting down.");
