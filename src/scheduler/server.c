@@ -18,9 +18,10 @@
 #include <arpa/inet.h>
 #include <sys/time.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #define SERVER_BACKLOG 64
-#define HELLO_TIMEOUT_SEC  5    /* max wait for the first message on a new connection */
+#define HELLO_TIMEOUT_SEC  300    /* max wait for the first message on a new connection */
 
 sched_config_t g_sched_cfg;
 
@@ -89,7 +90,29 @@ static void *handshake_thread(void *arg)
             p.login.username[USERNAME_MAX_LEN] = '\0';
             log_line("SCHEDULER", "TEMP: client hello from %s (user '%s')",
                      ip, p.login.username);
-            /* TODO: client_handler_run(fd, &p.login); return NULL;   // handler owns fd */
+
+            /* TEMP until client_handler_run(fd, &p.login) exists. */
+            if (net_send_msg(fd, MSG_LOGIN_ACK, NULL, 0) == 0) {
+                /* Copy the name: p must not be reused for later messages. */
+                char user[USERNAME_MAX_LEN + 1];
+                snprintf(user, sizeof user, "%s", p.login.username);
+
+                /* p is only 32 bytes (msg_submit_t is 276): use a bigger buffer. */
+                msg_header_t h2;
+                char buf[1024];
+                while (net_recv_msg(fd, &h2, buf, sizeof buf) == 1) {
+                    log_line("SCHEDULER", "TEMP: user '%s' sent msg type %u (%u bytes)",
+                             user, (unsigned)h2.type, (unsigned)h2.len);
+
+                    /* Echo a text reply so the client's output/redraw can be tested. */
+                    char reply[64];
+                    snprintf(reply, sizeof reply, "TEMP: got your message type %u",
+                             (unsigned)h2.type);
+                    net_send_msg(fd, MSG_TEXT_RESP, reply, (uint32_t)strlen(reply));
+                }
+                log_line("SCHEDULER", "TEMP: client '%s' disconnected", user);
+            }
+            /* falls through to close(fd) below */
         }
     }
     else if (h.type == MSG_HELLO_WORKER) {
