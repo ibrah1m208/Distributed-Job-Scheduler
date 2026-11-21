@@ -116,7 +116,8 @@ int cache_init(void)
         const char *n = de->d_name;
         if (strlen(n) <= 41 || n[40] != '_' || !is_hex40(n)) continue;
         char sha[PROTO_SHA1_HEX]; memcpy(sha, n, 40); sha[40] = '\0';
-        char p[PATH_MAX]; snprintf(p, sizeof p, "%s/%s", g_dir, n);
+        char p[PATH_MAX];
+        if (snprintf(p, sizeof p, "%s/%s", g_dir, n) >= (int)sizeof p) continue;
         struct stat st;
         if (stat(p, &st) < 0 || !S_ISREG(st.st_mode)) continue;
         entry_t *e = add_locked(sha, n + 41, (uint64_t)st.st_size);
