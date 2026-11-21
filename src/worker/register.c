@@ -9,10 +9,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "common/discovery.h"
 #include "common/log.h"
 #include "common/net.h"
 #include "common/proto.h"
 #include "common/util.h"
+
 
 worker_ctx_t g_worker = { .sock = -1, .send_mtx = PTHREAD_MUTEX_INITIALIZER,
                           .discovery_port = DEFAULT_DISCOVERY_PORT };
@@ -43,32 +45,23 @@ void register_clamp_resources(worker_ctx_t *w)
     }
 }
 
-/* TODO(Member 2): common/net.h has no UDP discovery helper yet. Replace the body with the real call
- * (broadcast, 3 tries x 2 s) returning 0 and filling ip/port when a scheduler answers. */
-static int discover_scheduler(uint16_t discovery_port, char *ip, size_t cap, uint16_t *tcp_port)
-{
-    (void)discovery_port; (void)ip; (void)cap; (void)tcp_port;
-    return -1;
-}
 
+
+/* Discovery first (UDP broadcast, 3 x 2 s), then the <ip> <port> given on the command line. */
 int register_find_scheduler(worker_ctx_t *w)
 {
-    wlog("Looking for scheduler via UDP discovery (port %u)...", w->discovery_port);
-    char ip[64]; uint16_t port;
-    if (discover_scheduler(w->discovery_port, ip, sizeof ip, &port) == 0) {
-        util_strlcpy(w->sched_ip, ip, sizeof w->sched_ip);
-        w->sched_port = port;
-        wlog("Scheduler found at %s:%u.", w->sched_ip, w->sched_port);
-        return 0;
+    char ip[64];
+    uint16_t port;
+    const char *fallback = w->fallback_ip[0] ? w->fallback_ip : NULL;
+
+    if (discovery_resolve(w->discovery_port, fallback, w->fallback_port, "WORKER",
+                          ip, sizeof ip, &port) < 0) {
+        fprintf(stderr, "[WORKER] ERROR: discovery failed and no <scheduler_ip> <scheduler_port> fallback was given.\n");
+        return -1;
     }
-    if (w->fallback_ip[0] && w->fallback_port) {
-        util_strlcpy(w->sched_ip, w->fallback_ip, sizeof w->sched_ip);
-        w->sched_port = w->fallback_port;
-        wlog("No discovery reply, using fallback %s:%u", w->sched_ip, w->sched_port);
-        return 0;
-    }
-    fprintf(stderr, "[WORKER] ERROR: discovery failed and no <scheduler_ip> <scheduler_port> fallback was given.\n");
-    return -1;
+    util_strlcpy(w->sched_ip, ip, sizeof w->sched_ip);
+    w->sched_port = port;
+    return 0;
 }
 
 int register_with_scheduler(worker_ctx_t *w)
