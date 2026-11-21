@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "worker/register.h"
 
+#include <arpa/inet.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,9 +11,11 @@
 
 #include "common/log.h"
 #include "common/net.h"
+#include "common/proto.h"
 #include "common/util.h"
 
-worker_ctx_t g_worker = { .sock = -1, .send_mtx = PTHREAD_MUTEX_INITIALIZER, .discovery_port = 9999 };
+worker_ctx_t g_worker = { .sock = -1, .send_mtx = PTHREAD_MUTEX_INITIALIZER,
+                          .discovery_port = DEFAULT_DISCOVERY_PORT };
 
 void wlog(const char *fmt, ...)
 {
@@ -38,14 +41,21 @@ void register_clamp_resources(worker_ctx_t *w)
              w->ram_mb, (unsigned long long)ram_mb, (unsigned long long)ram_mb);
         w->ram_mb = (uint32_t)ram_mb;
     }
-    /* gpus is just a counter: never clamped. */
+}
+
+/* TODO(Member 2): common/net.h has no UDP discovery helper yet. Replace the body with the real call
+ * (broadcast, 3 tries x 2 s) returning 0 and filling ip/port when a scheduler answers. */
+static int discover_scheduler(uint16_t discovery_port, char *ip, size_t cap, uint16_t *tcp_port)
+{
+    (void)discovery_port; (void)ip; (void)cap; (void)tcp_port;
+    return -1;
 }
 
 int register_find_scheduler(worker_ctx_t *w)
 {
     wlog("Looking for scheduler via UDP discovery (port %u)...", w->discovery_port);
     char ip[64]; uint16_t port;
-    if (net_discover(w->discovery_port, ip, sizeof ip, &port) == 0) {
+    if (discover_scheduler(w->discovery_port, ip, sizeof ip, &port) == 0) {
         util_strlcpy(w->sched_ip, ip, sizeof w->sched_ip);
         w->sched_port = port;
         wlog("Scheduler found at %s:%u.", w->sched_ip, w->sched_port);
@@ -66,25 +76,32 @@ int register_with_scheduler(worker_ctx_t *w)
     if (register_find_scheduler(w) < 0) return -1;
 
     wlog("Connecting to scheduler at %s:%u...", w->sched_ip, w->sched_port);
-    int fd = net_connect(w->sched_ip, w->sched_port);
+    int fd = net_connect_tcp(w->sched_ip, w->sched_port);
     if (fd < 0) { wlog("ERROR: could not connect to %s:%u", w->sched_ip, w->sched_port); return -1; }
 
-    reg_req_t rq = { w->cores, w->ram_mb, w->gpus };
-    if (net_send_msg(fd, MSG_REGISTER, &rq, sizeof rq) < 0) { close(fd); return -1; }
+    msg_worker_register_t rq = { htonl(w->cores), htonl(w->ram_mb), htonl(w->gpus) };
+    if (net_send_msg(fd, MSG_HELLO_WORKER, &rq, sizeof rq) < 0) { close(fd); return -1; }
 
-    uint16_t type; void *pl = NULL; uint32_t len = 0;
-    if (net_recv_msg(fd, &type, &pl, &len) < 0 || type != MSG_REGISTER_ACK || len < sizeof(reg_ack_t)) {
-        wlog("ERROR: bad or missing registration response");
-        free(pl); close(fd); return -1;
+    msg_header_t h;
+    uint8_t buf[256];
+    int r = net_recv_msg(fd, &h, buf, sizeof buf);
+    if (r != 1 || h.type != MSG_REGISTER_ACK || h.len < sizeof(msg_register_ack_t)) {
+        if (r == 1 && h.type == MSG_ERROR && h.len >= sizeof(msg_error_t)) {
+            msg_error_t e; memcpy(&e, buf, sizeof e); e.msg[sizeof e.msg - 1] = '\0';
+            wlog("ERROR: scheduler refused registration: %s", e.msg);
+        } else {
+            wlog("ERROR: bad or missing registration response");
+        }
+        close(fd);
+        return -1;
     }
-    reg_ack_t ack; memcpy(&ack, pl, sizeof ack); free(pl);
-    if (ack.status != 0) { wlog("ERROR: scheduler rejected registration (status %u)", ack.status); close(fd); return -1; }
+    msg_register_ack_t ack; memcpy(&ack, buf, sizeof ack);
 
     pthread_mutex_lock(&w->send_mtx);
     w->sock = fd;
     pthread_mutex_unlock(&w->send_mtx);
-    w->id = ack.worker_id;
-    w->state = WS_ALIVE;
+    w->id = ntohl(ack.worker_id);
+    w->state = WORKER_ALIVE;
     __atomic_store_n(&w->conn_up, 1, __ATOMIC_SEQ_CST);
 
     wlog("Registered successfully. ID: %u. Capacity: %u Cores, %uMB RAM, %u GPU.", w->id, w->cores, w->ram_mb, w->gpus);

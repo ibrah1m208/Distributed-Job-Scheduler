@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,6 +8,7 @@
 
 #include "common/net.h"
 #include "common/proto.h"
+#include "common/proto_ext.h"
 #include "common/util.h"
 #include "worker/cache.h"
 #include "worker/checkpoint.h"
@@ -52,47 +54,56 @@ static void parse_args(int argc, char **argv, worker_ctx_t *w)
 /* Returns when the connection drops or we are shutting down. */
 static void serve(void)
 {
-    for (;;) {
-        uint16_t type; void *pl = NULL; uint32_t len = 0;
-        if (net_recv_msg(g_worker.sock, &type, &pl, &len) < 0) { free(pl); return; }
+    uint8_t *buf = malloc(PROTO_MAX_PAYLOAD);                   /* one reusable receive buffer (<= 1 MB per message) */
+    if (!buf) return;
 
-        switch (type) {
+    for (;;) {
+        msg_header_t h;
+        int r = net_recv_msg(g_worker.sock, &h, buf, PROTO_MAX_PAYLOAD);   /* 1 = msg, 0 = closed, -1 = error */
+        if (r != 1) break;
+
+        switch (h.type) {
         case MSG_JOB_ASSIGN:
-            if (len >= sizeof(job_assign_t)) {
-                const job_assign_t *a = pl;
-                if (drain_is_active()) {                        /* DRAINING: refuse new work, scheduler requeues it */
-                    job_result_t r; memset(&r, 0, sizeof r);
-                    r.job_id = a->job_id; r.status = RES_REJECTED; r.exit_code = -1;
-                    util_strlcpy(r.diagnosis, "worker is draining", sizeof r.diagnosis);
-                    worker_send(MSG_JOB_RESULT, &r, sizeof r);
-                } else {
+            if (h.len >= sizeof(msg_job_assign_t)) {
+                const msg_job_assign_t *a = (const msg_job_assign_t *)buf;
+                if (drain_is_active())                          /* DRAINING: refuse new work, scheduler requeues it */
+                    job_runner_reject((int)ntohl(a->job_id), "worker is draining");
+                else
                     job_runner_on_assign(a);
-                }
             }
             break;
-        case MSG_BINARY_PAYLOAD:
-            if (len >= sizeof(binary_hdr_t)) {
-                const binary_hdr_t *h = pl;
-                if (len - sizeof *h >= h->size) job_runner_on_binary_payload(h, (const char *)pl + sizeof *h);
-            }
+        case MSG_JOB_BINARY_CHUNK:
+            job_runner_on_binary_chunk(buf, h.len);
             break;
-        case MSG_BINARY_CACHED:
-            if (len >= sizeof(binary_cached_t)) job_runner_on_binary_cached(pl);
+        case MSG_JOB_BINARY_CACHED:
+            if (h.len >= sizeof(msg_binary_ref_t)) job_runner_on_binary_cached((const msg_binary_ref_t *)buf);
             break;
         case MSG_CHECKPOINT_RESTORE:
-            if (len >= sizeof(checkpoint_hdr_t)) {
-                const checkpoint_hdr_t *h = pl;
-                if (len - sizeof *h >= h->len) checkpoint_on_restore(h, (const char *)pl + sizeof *h);
+            if (h.len >= sizeof(msg_checkpoint_t)) {
+                const msg_checkpoint_t *c = (const msg_checkpoint_t *)buf;
+                if (h.len - sizeof *c >= ntohl(c->len)) checkpoint_on_restore(c, buf + sizeof *c);
             }
             break;
-        case MSG_JOB_CANCEL:
-            if (len >= sizeof(job_cancel_t)) { const job_cancel_t *c = pl; job_runner_on_cancel(c->job_id, c->reason); }
+        case MSG_JOB_KILL:
+        case MSG_JOB_PREEMPT:
+        case MSG_JOB_MIGRATE:
+            if (h.len >= sizeof(msg_job_ref_t)) {
+                int id = (int)ntohl(((const msg_job_ref_t *)buf)->job_id);
+                job_runner_on_cancel(id, h.type == MSG_JOB_KILL ? CANCEL_USER :
+                                         h.type == MSG_JOB_PREEMPT ? CANCEL_PREEMPT : CANCEL_MIGRATE);
+            }
+            break;
+        case MSG_ERROR:
+            if (h.len >= sizeof(msg_error_t)) {
+                msg_error_t e; memcpy(&e, buf, sizeof e); e.msg[sizeof e.msg - 1] = '\0';
+                wlog("Scheduler reported error %d: %s", (int)ntohl((uint32_t)e.code), e.msg);
+            }
             break;
         default:
-            wlog("Ignoring unknown message type %u", (unsigned)type);
+            wlog("Ignoring unknown message type %u", (unsigned)h.type);
         }
-        free(pl);
     }
+    free(buf);
 }
 
 int main(int argc, char **argv)
@@ -129,6 +140,6 @@ int main(int argc, char **argv)
         if (drain_is_active()) break;                           /* we were leaving anyway */
     }
     register_disconnect(w);
-    w->state = WS_STOPPED;
+    w->state = WORKER_DEAD;
     return 0;
 }

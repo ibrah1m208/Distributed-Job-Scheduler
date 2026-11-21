@@ -1,12 +1,14 @@
 #define _GNU_SOURCE
 #include "worker/output.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <string.h>
 #include <unistd.h>
 
+#include "common/proto.h"
 #include "common/util.h"
 #include "worker/register.h"
 
@@ -19,13 +21,13 @@ static int pump(job_t *j, size_t budget)
     if (fd < 0) return errno == ENOENT ? 0 : -1;   /* child may not have created it yet */
     if (lseek(fd, j->out_offset, SEEK_SET) < 0) { close(fd); return -1; }
 
-    uint8_t buf[sizeof(output_hdr_t) + PROTO_OUT_CHUNK];
+    uint8_t buf[sizeof(msg_job_output_t) + PROTO_OUT_CHUNK];
     int sent = 0;
     while ((size_t)sent < budget) {
-        ssize_t n = read(fd, buf + sizeof(output_hdr_t), PROTO_OUT_CHUNK);
+        ssize_t n = read(fd, buf + sizeof(msg_job_output_t), PROTO_OUT_CHUNK);
         if (n < 0) { if (errno == EINTR) continue; sent = -1; break; }
         if (n == 0) break;
-        output_hdr_t h = { j->job_id, (uint32_t)n };
+        msg_job_output_t h = { htonl((uint32_t)j->job_id), 1 };   /* stdout+stderr share output.log: stream 1 */
         memcpy(buf, &h, sizeof h);
         if (worker_send(MSG_JOB_OUTPUT, buf, (uint32_t)(sizeof h + (size_t)n)) < 0) { sent = -1; break; }
         j->out_offset += n;                         /* only advance after a successful send */

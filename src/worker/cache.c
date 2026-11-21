@@ -11,7 +11,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "common/proto.h"
+#include <arpa/inet.h>
+#include "common/proto_ext.h"
 #include "common/sha1.h"
 #include "common/util.h"
 #include "worker/register.h"
@@ -21,7 +22,7 @@
 typedef struct {
     int      used;
     char     sha1[PROTO_SHA1_HEX];
-    char     name[PROTO_NAME_MAX];
+    char     name[PATH_MAX_LEN];
     uint64_t size;
     uint64_t last_used;          /* logical clock: bigger = more recent */
     int      in_use;             /* running jobs using it */
@@ -195,10 +196,10 @@ int cache_send_report(void)
     pthread_mutex_lock(&g_mtx);
     uint32_t n = 0;
     for (int i = 0; i < CACHE_MAX_ENTRIES; i++) if (g_ent[i].used) n++;
-    size_t sz = sizeof(cache_report_hdr_t) + (size_t)n * PROTO_SHA1_HEX;
+    size_t sz = sizeof(msg_cache_report_t) + (size_t)n * PROTO_SHA1_HEX;
     uint8_t *buf = calloc(1, sz);
     if (!buf) { pthread_mutex_unlock(&g_mtx); return -1; }
-    cache_report_hdr_t h = { n };
+    msg_cache_report_t h = { htonl(n) };
     memcpy(buf, &h, sizeof h);
     size_t off = sizeof h;
     for (int i = 0; i < CACHE_MAX_ENTRIES; i++)

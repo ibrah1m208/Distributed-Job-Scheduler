@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "worker/checkpoint.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -41,21 +42,44 @@ int checkpoint_prepare_locked(job_t *j)
     return 0;
 }
 
-void checkpoint_on_restore(const checkpoint_hdr_t *h, const void *data)
+#define STASH_MAX 8
+static struct { int used; int32_t job_id; uint32_t seq; void *data; size_t len; } g_stash[STASH_MAX];
+static pthread_mutex_t g_stash_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+void checkpoint_on_restore(const msg_checkpoint_t *h, const void *data)
 {
-    job_runner_lock();
-    job_t *j = job_runner_find_locked(h->job_id);
-    if (!j || j->state != JS_PENDING) {
-        wlog("Checkpoint for unknown/non-pending Job %d ignored (expected JOB_ASSIGN first)", h->job_id);
-        job_runner_unlock();
-        return;
+    int32_t id = (int32_t)ntohl(h->job_id);
+    uint32_t len = ntohl(h->len);
+    void *copy = malloc(len ? len : 1);
+    if (!copy) return;
+    memcpy(copy, data, len);
+
+    pthread_mutex_lock(&g_stash_mtx);
+    int slot = -1;
+    for (int i = 0; i < STASH_MAX; i++) if (g_stash[i].used && g_stash[i].job_id == id) slot = i;
+    for (int i = 0; i < STASH_MAX && slot < 0; i++) if (!g_stash[i].used) slot = i;
+    if (slot < 0) slot = 0;                                           /* table full: drop the oldest-ish */
+    if (g_stash[slot].used) free(g_stash[slot].data);
+    g_stash[slot].used = 1; g_stash[slot].job_id = id; g_stash[slot].seq = ntohl(h->seq);
+    g_stash[slot].data = copy; g_stash[slot].len = len;
+    pthread_mutex_unlock(&g_stash_mtx);
+    wlog("Checkpoint #%u for Job %d stashed (%u bytes), waiting for its assignment", ntohl(h->seq), id, len);
+}
+
+int checkpoint_attach_stash_locked(job_t *j)
+{
+    int found = 0;
+    pthread_mutex_lock(&g_stash_mtx);
+    for (int i = 0; i < STASH_MAX; i++) {
+        if (g_stash[i].used && g_stash[i].job_id == j->job_id) {
+            free(j->ckpt_data);
+            j->ckpt_data = g_stash[i].data; j->ckpt_len = g_stash[i].len; j->ckpt_seq = g_stash[i].seq;
+            g_stash[i].used = 0; g_stash[i].data = NULL;
+            found = 1;
+        }
     }
-    free(j->ckpt_data);
-    j->ckpt_data = malloc(h->len ? h->len : 1);
-    if (j->ckpt_data) { memcpy(j->ckpt_data, data, h->len); j->ckpt_len = h->len; }
-    j->ckpt_seq = h->seq;                                             /* keep numbering continuous */
-    job_runner_mark_ready_locked(j, AWAIT_CKPT);
-    job_runner_unlock();
+    pthread_mutex_unlock(&g_stash_mtx);
+    return found;
 }
 
 int checkpoint_poll_locked(job_t *j)
@@ -76,9 +100,9 @@ int checkpoint_poll_locked(job_t *j)
         j->ckpt_mtime = ST_MTIME(st); j->ckpt_ino = st.st_ino;        /* don't retry every 500 ms */
         return 0;
     }
-    uint8_t *buf = malloc(sizeof(checkpoint_hdr_t) + len);
+    uint8_t *buf = malloc(sizeof(msg_checkpoint_t) + len);
     if (!buf) { free(data); return 0; }
-    checkpoint_hdr_t h = { j->job_id, j->ckpt_seq + 1, (uint32_t)len, 0 };
+    msg_checkpoint_t h = { htonl((uint32_t)j->job_id), htonl(j->ckpt_seq + 1), htonl((uint32_t)len) };
     memcpy(buf, &h, sizeof h);
     memcpy(buf + sizeof h, data, len);
     int rc = worker_send(MSG_CHECKPOINT, buf, (uint32_t)(sizeof h + len));
