@@ -2,7 +2,7 @@
 #define WORKER_CHECKPOINT_H
 /* Section 14 (worker side). Job writes $OSN_CHECKPOINT_DIR/state via rename();
  * we poll stat() every 500 ms and ship new states to the scheduler. */
-#include "common/proto_ext.h"
+#include "common/proto.h"
 #include "worker/job_runner.h"
 
 #define CHECKPOINT_POLL_MS 500

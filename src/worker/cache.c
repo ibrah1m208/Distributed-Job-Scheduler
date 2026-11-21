@@ -12,7 +12,7 @@
 #include <unistd.h>
 
 #include <arpa/inet.h>
-#include "common/proto_ext.h"
+#include "common/proto.h"
 #include "common/sha1.h"
 #include "common/util.h"
 #include "worker/register.h"

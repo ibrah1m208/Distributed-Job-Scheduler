@@ -15,7 +15,7 @@
 #include <string.h>
 
 #include "common/log.h"
-#include "common/proto_ext.h"
+#include "common/proto.h"
 #include "scheduler/sched_hooks.h"
 
 #define JOB_BUCKETS 256

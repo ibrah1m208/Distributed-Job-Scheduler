@@ -6,7 +6,6 @@
 #include <string.h>
 
 #include "common/proto.h"
-#include "common/proto_ext.h"
 #include "common/util.h"
 #include "worker/job_runner.h"
 #include "worker/register.h"

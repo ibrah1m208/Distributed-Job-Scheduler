@@ -25,13 +25,17 @@
 
 #define JOB_QUEUE_CAPACITY       1024          /* Section 4A: bounded queue */
 #define JOB_MAX_ATTEMPTS         3             /* Section 4C: retry limit (constant, not a flag) */
-#define JOB_PRIO_MAX             3             /* Section 3: submit flags*/
+#define JOB_PRIO_MAX             3             /* Section 3: submit flags */
 
 #define HEARTBEAT_INTERVAL_SEC   2             /* Section 4C */
 #define HEARTBEAT_SUSPECT_MISSES 1
 #define HEARTBEAT_DEAD_MISSES    3
 
 #define LOG_BUFFER_BYTES         (64 * 1024)   /* Section 6: per-job ring buffer */
+
+#define PROTO_SHA1_HEX           41            /* binary cache key: 40 hex chars + NUL */
+#define PROTO_OUT_CHUNK          4096          /* worker output chunk size */
+#define PROTO_MAX_CKPT           (64 * 1024)   /* checkpoints are "a few KB" */
 
 /* ------------------------------------------------------------------ */
 /* Scheduling algorithm (CLI arg of ./scheduler)                       */
@@ -89,17 +93,47 @@ typedef enum {
     MSG_LOG_CHUNK         = 19,  /* sched  -> client: raw job output bytes    */
     /* TODO (M3/M4): MSG_MIGRATE_REQ, MSG_CRONS_REQ, MSG_CANCEL_CRON_REQ */
 
-    /* --- Worker <-> scheduler --- */
-    MSG_HEARTBEAT         = 30,  /* worker -> sched : msg_heartbeat_t        */
+    /* --- Worker <-> scheduler: core --- */
+    MSG_HEARTBEAT         = 30,  /* worker -> sched : msg_heartbeat_t + telemetry */
     MSG_JOB_ASSIGN        = 31,  /* sched  -> worker: msg_job_assign_t       */
     MSG_JOB_BINARY_CHUNK  = 32,  /* sched  -> worker: raw bytes              */
     MSG_JOB_OUTPUT        = 33,  /* worker -> sched : msg_job_output_t + data */
     MSG_JOB_FINISHED      = 34,  /* worker -> sched : msg_job_finished_t     */
     MSG_JOB_KILL          = 35,  /* sched  -> worker: msg_job_ref_t          */
-    /* TODO (M2+): MSG_DRAIN, checkpoint messages, cache messages */
+
+    /* --- Scheduler -> worker: cache, preemption, migration, checkpoints --- */
+    MSG_JOB_BINARY_CACHED  = 40, /* msg_binary_ref_t. Sent INSTEAD of binary chunks: the preceding
+                                    MSG_JOB_ASSIGN had is_path_cmd=0 and binary_size=0
+                                    ("you already have this one"). */
+    MSG_JOB_PREEMPT        = 41, /* msg_job_ref_t: SIGKILL, report STOP_PREEMPTED */
+    MSG_JOB_MIGRATE        = 42, /* msg_job_ref_t: SIGTERM, SIGKILL after 2 s, report STOP_MIGRATED */
+    MSG_CHECKPOINT_RESTORE = 43, /* msg_checkpoint_t + data. Sent BEFORE that job's MSG_JOB_ASSIGN. */
+
+    /* --- Worker -> scheduler: drain, stats, stops, cache, checkpoints --- */
+    MSG_DRAIN              = 50, /* (empty) worker entered DRAINING */
+    MSG_JOB_STATS          = 51, /* msg_job_stats_t, sent just before the job's final message */
+    MSG_JOB_STOPPED        = 52, /* msg_job_stopped_t: cancelled / preempted / migrated / rejected */
+    MSG_CACHE_REPORT       = 53, /* msg_cache_report_t + count * char[PROTO_SHA1_HEX] (full list) */
+    MSG_NEED_BINARY        = 54, /* msg_binary_ref_t: cached file vanished. Scheduler answers with a
+                                    fresh MSG_JOB_ASSIGN (same job_id, real binary_size) + chunks.
+                                    No attempt used. */
+    MSG_CHECKPOINT         = 55, /* msg_checkpoint_t + data (latest state file of a running job) */
 
     MSG_ERROR             = 99,  /* either way: msg_error_t                  */
 } msg_type_t;
+
+/* ------------------------------------------------------------------ */
+/* How a job ended on the worker                                       */
+/* ------------------------------------------------------------------ */
+/* MSG_JOB_FINISHED is used for COMPLETED (exit_code == 0 && term_signal == 0)
+ * and FAILED (anything else); `reason` carries the diagnosis.
+ * Everything else the worker ends goes through MSG_JOB_STOPPED with one of: */
+typedef enum {
+    STOP_CANCELLED = 1,
+    STOP_PREEMPTED = 2,   /* requeue WITHOUT using up an attempt */
+    STOP_MIGRATED  = 3,   /* requeue WITHOUT using up an attempt */
+    STOP_REJECTED  = 4,   /* requeue WITHOUT using up an attempt */
+} stop_kind_t;
 
 /* ------------------------------------------------------------------ */
 /* Header                                                              */
@@ -112,7 +146,7 @@ typedef struct __attribute__((packed)) {
 } msg_header_t;
 
 /* ------------------------------------------------------------------ */
-/* Payloads (Milestone 1 set — extend as you go)                       */
+/* Payloads: handshake + client                                        */
 /* ------------------------------------------------------------------ */
 typedef struct __attribute__((packed)) {
     char username[USERNAME_MAX_LEN + 1];
@@ -133,7 +167,7 @@ typedef struct __attribute__((packed)) {
     uint32_t cores;
     uint32_t ram_mb;
     uint32_t time_sec;
-    uint32_t prio;       /* 1..3 */
+    uint32_t prio;       /* 1..JOB_PRIO_MAX */
     uint32_t gpus;
     /* TODO (M3): depends_on, group, preemptible, every */
 } msg_submit_t;
@@ -152,11 +186,24 @@ typedef struct __attribute__((packed)) {
     uint8_t  follow;     /* 1 = logs -f */
 } msg_logs_req_t;
 
+/* ------------------------------------------------------------------ */
+/* Payloads: worker <-> scheduler                                      */
+/* ------------------------------------------------------------------ */
+
+/* Heartbeat payload = msg_heartbeat_t followed by
+ * (len - sizeof(msg_heartbeat_t)) / sizeof(msg_job_telemetry_t) entries. */
 typedef struct __attribute__((packed)) {
     uint32_t cpu_load_pct;   /* 0..100 (Section 4D) */
     uint32_t running_jobs;
-    /* TODO (M2): per-job telemetry (Section 5D) */
 } msg_heartbeat_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t job_id;
+    uint64_t rss_kb;
+    uint64_t peak_rss_kb;
+    uint64_t page_faults;
+    uint64_t cpu_ms;
+} msg_job_telemetry_t;       /* Section 5D: per-job telemetry */
 
 typedef struct __attribute__((packed)) {
     uint32_t job_id;
@@ -171,7 +218,7 @@ typedef struct __attribute__((packed)) {
 typedef struct __attribute__((packed)) {
     uint32_t job_id;
     uint8_t  stream;         /* 1 = stdout, 2 = stderr */
-    /* followed by raw output bytes */
+    /* followed by raw output bytes (at most PROTO_OUT_CHUNK) */
 } msg_job_output_t;
 
 typedef struct __attribute__((packed)) {
@@ -181,6 +228,38 @@ typedef struct __attribute__((packed)) {
     char     reason[REASON_MAX_LEN];
 } msg_job_finished_t;
 
+typedef struct __attribute__((packed)) {
+    uint32_t job_id;
+    uint32_t kind;           /* stop_kind_t */
+    char     reason[REASON_MAX_LEN];
+} msg_job_stopped_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t job_id;
+    uint64_t peak_rss_kb;
+    uint64_t cpu_ms;
+    uint64_t page_faults;
+} msg_job_stats_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t job_id;
+    char     sha1[PROTO_SHA1_HEX];
+} msg_binary_ref_t;          /* MSG_JOB_BINARY_CACHED, MSG_NEED_BINARY */
+
+typedef struct __attribute__((packed)) {
+    uint32_t count;
+    /* followed by count * char[PROTO_SHA1_HEX] */
+} msg_cache_report_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t job_id;
+    uint32_t seq;
+    uint32_t len;            /* data bytes that follow (at most PROTO_MAX_CKPT) */
+} msg_checkpoint_t;          /* MSG_CHECKPOINT, MSG_CHECKPOINT_RESTORE */
+
+/* ------------------------------------------------------------------ */
+/* Errors (either direction)                                           */
+/* ------------------------------------------------------------------ */
 typedef enum {
     ERR_NONE = 0,
     ERR_QUEUE_FULL,

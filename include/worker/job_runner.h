@@ -10,7 +10,6 @@
 #include <time.h>
 
 #include "common/proto.h"
-#include "common/proto_ext.h"
 #include "worker/diagnose.h"
 #include "worker/telemetry.h"
 

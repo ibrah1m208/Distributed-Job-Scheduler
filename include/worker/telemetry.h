@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-/* Host-order per-job record; heartbeat.c converts it to msg_job_telemetry_t (proto_ext.h). */
+/* Host-order per-job record; heartbeat.c converts it to msg_job_telemetry_t (proto.h). */
 typedef struct {
     uint64_t rss_kb;          /* current resident memory */
     uint64_t peak_rss_kb;     /* highest rss_kb seen */

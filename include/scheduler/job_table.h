@@ -156,7 +156,7 @@ void job_table_rescue(uint32_t dead_worker_id);
 
 /* ---- called by worker_handler (Member 2) for worker -> scheduler messages ---- */
 void job_table_on_finished(uint32_t job_id, int32_t exit_code, int32_t term_signal, const char *reason);
-void job_table_on_stopped(uint32_t job_id, uint32_t kind /* STOP_* in proto_ext.h */, const char *reason);
+void job_table_on_stopped(uint32_t job_id, uint32_t kind /* STOP_* in proto.h */, const char *reason);
 void job_table_on_stats(uint32_t job_id, uint64_t peak_rss_kb, uint64_t cpu_ms, uint64_t page_faults);
 void job_table_on_telemetry(uint32_t job_id, uint64_t rss_kb, uint64_t peak_rss_kb,
                             uint64_t page_faults, uint64_t cpu_ms);

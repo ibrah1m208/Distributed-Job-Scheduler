@@ -46,7 +46,7 @@ void job_runner_kill_group(job_t *j, int sig)
     if (kill(-j->pid, sig) < 0) kill(j->pid, sig);      /* job is its own process group leader */
 }
 
-/* ---------- reporting (wire format: proto.h / proto_ext.h, network byte order) ---------- */
+/* ---------- reporting (wire format: proto.h, network byte order) ---------- */
 
 static void send_stats(int job_id, const job_telemetry_t *t)
 {

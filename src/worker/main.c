@@ -8,7 +8,6 @@
 
 #include "common/net.h"
 #include "common/proto.h"
-#include "common/proto_ext.h"
 #include "common/util.h"
 #include "worker/cache.h"
 #include "worker/checkpoint.h"
