@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "worker/job_runner.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -12,6 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "common/sha1.h"
 #include "common/util.h"
 #include "worker/cache.h"
 #include "worker/checkpoint.h"
@@ -44,23 +46,45 @@ void job_runner_kill_group(job_t *j, int sig)
     if (kill(-j->pid, sig) < 0) kill(j->pid, sig);      /* job is its own process group leader */
 }
 
-/* ---------- reporting ---------- */
+/* ---------- reporting (wire format: proto.h / proto_ext.h, network byte order) ---------- */
 
-static void send_result(int job_id, uint32_t status, const char *diag, const job_telemetry_t *t,
-                        int exit_code, int term_signal)
+static void send_stats(int job_id, const job_telemetry_t *t)
 {
-    job_result_t r;
-    memset(&r, 0, sizeof r);
-    r.job_id = job_id; r.status = status; r.exit_code = exit_code; r.term_signal = term_signal;
-    if (t) { r.peak_rss_kb = t->peak_rss_kb; r.cpu_ms = t->cpu_ms; r.page_faults = t->page_faults; }
-    util_strlcpy(r.diagnosis, diag, sizeof r.diagnosis);
-    worker_send(MSG_JOB_RESULT, &r, sizeof r);
+    msg_job_stats_t m = { htonl((uint32_t)job_id), util_hton64(t->peak_rss_kb),
+                          util_hton64(t->cpu_ms), util_hton64(t->page_faults) };
+    worker_send(MSG_JOB_STATS, &m, sizeof m);
 }
+
+/* COMPLETED (exit 0, no signal) or FAILED (anything else): the diagnosis goes in `reason`. */
+static void send_finished(int job_id, int exit_code, int term_signal, const char *diag)
+{
+    msg_job_finished_t m;
+    memset(&m, 0, sizeof m);
+    m.job_id = htonl((uint32_t)job_id);
+    m.exit_code = (int32_t)htonl((uint32_t)exit_code);
+    m.term_signal = (int32_t)htonl((uint32_t)term_signal);
+    util_strlcpy(m.reason, diag, sizeof m.reason);
+    worker_send(MSG_JOB_FINISHED, &m, sizeof m);
+}
+
+/* Cancelled / preempted / migrated / rejected (the last three: requeue without using an attempt). */
+static void send_stopped(int job_id, uint32_t kind, const char *why)
+{
+    msg_job_stopped_t m;
+    memset(&m, 0, sizeof m);
+    m.job_id = htonl((uint32_t)job_id);
+    m.kind = htonl(kind);
+    util_strlcpy(m.reason, why, sizeof m.reason);
+    worker_send(MSG_JOB_STOPPED, &m, sizeof m);
+}
+
+void job_runner_reject(int job_id, const char *why) { send_stopped(job_id, STOP_REJECTED, why); }
 
 static void free_slot_locked(job_t *j)
 {
     if (j->cache_ref) cache_release(j->sha1);
     free(j->ckpt_data);
+    free(j->bin_buf);
     memset(j, 0, sizeof *j);                            /* state = JS_FREE */
 }
 
@@ -69,26 +93,38 @@ static void finalize_locked(job_t *j)
 {
     telemetry_update(j->pid, &j->telem);                /* best effort: usually already reaped */
     checkpoint_poll_locked(j);                          /* capture a last checkpoint written on SIGTERM */
-    output_flush_locked(j);                             /* remaining output BEFORE the result */
+    output_flush_locked(j);                             /* remaining output BEFORE the final message */
 
-    char diag[PROTO_DIAG_MAX];
+    char diag[REASON_MAX_LEN];
     int code, sig;
-    uint32_t status = diagnose_status(j->wait_status, j->kill_reason, j->time_sec, j->ram_mb,
-                                      diag, sizeof diag, &code, &sig);
-    send_result(j->job_id, status, diag, &j->telem, code, sig);
+    jobend_t end = diagnose_status(j->wait_status, j->kill_reason, j->time_sec, j->ram_mb,
+                                   diag, sizeof diag, &code, &sig);
+    send_stats(j->job_id, &j->telem);
 
-    if (status == RES_COMPLETED)   wlog("Job %d RUNNING -> COMPLETED", j->job_id);
-    else if (status == RES_FAILED) wlog("[ERROR] Job %d Failed. Diagnosis: %s", j->job_id, diag);
-    else                           wlog("Job %d stopped: %s", j->job_id, diag);
+    switch (end) {
+    case JOBEND_COMPLETED:
+        send_finished(j->job_id, code, sig, diag);
+        wlog("Job %d RUNNING -> COMPLETED", j->job_id);
+        break;
+    case JOBEND_FAILED:
+        send_finished(j->job_id, code, sig, diag);
+        wlog("[ERROR] Job %d Failed. Diagnosis: %s", j->job_id, diag);
+        break;
+    default:
+        send_stopped(j->job_id, end == JOBEND_CANCELLED ? STOP_CANCELLED :
+                                end == JOBEND_PREEMPTED ? STOP_PREEMPTED :
+                                end == JOBEND_MIGRATED  ? STOP_MIGRATED  : STOP_REJECTED, diag);
+        wlog("Job %d stopped: %s", j->job_id, diag);
+    }
 
     util_rm_rf(j->workdir);                             /* only now: output is already sent */
     free_slot_locked(j);
 }
 
-static void fail_pending_locked(job_t *j, uint32_t status, const char *why)
+static void fail_pending_locked(job_t *j, const char *why)
 {
     wlog("Job %d could not start: %s", j->job_id, why);
-    send_result(j->job_id, status, why, NULL, -1, 0);
+    send_finished(j->job_id, -1, 0, why);
     util_rm_rf(j->workdir);
     free_slot_locked(j);
 }
@@ -143,30 +179,30 @@ static void child_exec(const job_t *j, char **envp)
 static void start_locked(job_t *j)
 {
     if (limits_prepare_workdir(j->job_id, j->workdir, sizeof j->workdir) < 0) {
-        fail_pending_locked(j, RES_FAILED, "could not create job directory"); return;
+        fail_pending_locked(j, "could not create job directory"); return;
     }
     snprintf(j->logpath,  sizeof j->logpath,  "%s/output.log",  j->workdir);
     snprintf(j->ckpt_dir, sizeof j->ckpt_dir, "%s/checkpoint", j->workdir);
 
-    if (j->binary_mode == BIN_PATH) {
+    if (j->is_path_cmd) {
         util_strlcpy(j->exec_path, j->path, sizeof j->exec_path);          /* execvp finds it in PATH */
     } else {
         char src[JOB_PATH_MAX];
-        if (cache_path(j->sha1, src, sizeof src) < 0) { fail_pending_locked(j, RES_FAILED, "binary missing from cache"); return; }
+        if (cache_path(j->sha1, src, sizeof src) < 0) { fail_pending_locked(j, "binary missing from cache"); return; }
         snprintf(j->exec_path, sizeof j->exec_path, "%s/%s", j->workdir, util_basename(j->path));
-        if (util_copy_file(src, j->exec_path, 0755) < 0) { fail_pending_locked(j, RES_FAILED, "could not copy binary into job dir"); return; }
+        if (util_copy_file(src, j->exec_path, 0755) < 0) { fail_pending_locked(j, "could not copy binary into job dir"); return; }
         cache_mark_used(j->sha1);                                           /* LRU touch + pin */
         j->cache_ref = 1;
     }
-    if (checkpoint_prepare_locked(j) < 0) { fail_pending_locked(j, RES_FAILED, "could not prepare checkpoint dir"); return; }
-    if (limits_chown_tree(j->workdir) < 0) { fail_pending_locked(j, RES_FAILED, "could not chown job dir to nobody"); return; }
+    if (checkpoint_prepare_locked(j) < 0) { fail_pending_locked(j, "could not prepare checkpoint dir"); return; }
+    if (limits_chown_tree(j->workdir) < 0) { fail_pending_locked(j, "could not chown job dir to nobody"); return; }
 
     char *kv = NULL;
     char **env = build_env(j, &kv);
-    if (!env) { fail_pending_locked(j, RES_FAILED, "out of memory"); return; }
+    if (!env) { fail_pending_locked(j, "out of memory"); return; }
 
     pid_t pid = fork();
-    if (pid < 0) { free(kv); free(env); fail_pending_locked(j, RES_FAILED, "fork failed"); return; }
+    if (pid < 0) { free(kv); free(env); fail_pending_locked(j, "fork failed"); return; }
     if (pid == 0) child_exec(j, env);                                      /* never returns */
 
     setpgid(pid, pid);                                                      /* also done in child: avoids a race */
@@ -188,55 +224,89 @@ void job_runner_mark_ready_locked(job_t *j, uint32_t await_bit)
 
 /* ---------- message handlers ---------- */
 
-void job_runner_on_assign(const job_assign_t *a)
+static int32_t g_recv_job = -1;     /* job the current run of MSG_JOB_BINARY_CHUNKs belongs to */
+
+void job_runner_on_assign(const msg_job_assign_t *a)
 {
+    int32_t id = (int32_t)ntohl(a->job_id);
     job_runner_lock();
-    if (job_runner_find_locked(a->job_id)) { job_runner_unlock(); return; }   /* duplicate assign */
-
-    job_t *j = NULL;
-    for (int i = 0; i < JOB_SLOTS && !j; i++) if (g_jobs[i].state == JS_FREE) j = &g_jobs[i];
-    if (!j) {
-        send_result(a->job_id, RES_REJECTED, "worker has no free job slots", NULL, -1, 0);
-        job_runner_unlock(); return;
+    job_t *j = job_runner_find_locked(id);
+    int fresh = 0;
+    if (j) {
+        /* A second assign for a pending job is the scheduler's answer to MSG_NEED_BINARY: restart the transfer. */
+        if (!(j->state == JS_PENDING && (j->awaiting & AWAIT_BINARY))) { job_runner_unlock(); return; }
+        free(j->bin_buf); j->bin_buf = NULL; j->bin_got = 0;
+    } else {
+        for (int i = 0; i < JOB_SLOTS && !j; i++) if (g_jobs[i].state == JS_FREE) j = &g_jobs[i];
+        if (!j) { job_runner_reject(id, "worker has no free job slots"); job_runner_unlock(); return; }
+        memset(j, 0, sizeof *j);
+        j->state = JS_PENDING;
+        j->job_id = id;
+        fresh = 1;
     }
-    memset(j, 0, sizeof *j);
-    j->state = JS_PENDING;
-    j->job_id = a->job_id;
-    j->cores = a->cores; j->ram_mb = a->ram_mb; j->time_sec = a->time_sec; j->gpus = a->gpus;
-    j->binary_mode = a->binary_mode;
-    util_strlcpy(j->path, a->path, sizeof j->path);
-    util_strlcpy(j->sha1, a->sha1, sizeof j->sha1);
-    if (a->binary_mode != BIN_PATH) j->awaiting |= AWAIT_BINARY;
-    if (a->has_checkpoint)          j->awaiting |= AWAIT_CKPT;
+    j->attempt = ntohl(a->attempt);
+    j->ram_mb = ntohl(a->ram_mb);
+    j->time_sec = ntohl(a->time_sec);
+    j->is_path_cmd = a->is_path_cmd != 0;
+    j->binary_size = util_ntoh64(a->binary_size);
+    memcpy(j->path, a->binary, sizeof j->path - 1);                       /* field may lack a NUL */
+    j->path[sizeof j->path - 1] = '\0';
+    if (fresh && checkpoint_attach_stash_locked(j)) wlog("Job %d will resume from checkpoint #%u", id, j->ckpt_seq);
 
-    wlog("Job %d ASSIGNED, forking...", j->job_id);
+    wlog("Job %d ASSIGNED (attempt %u), forking...", id, j->attempt);
+    j->awaiting = 0;
+    if (!j->is_path_cmd) {
+        j->awaiting |= AWAIT_BINARY;                                      /* chunks, or a BINARY_CACHED message */
+        if (j->binary_size > 0) {
+            if (j->binary_size > MAX_BINARY_BYTES || !(j->bin_buf = malloc((size_t)j->binary_size))) {
+                fail_pending_locked(j, "binary too large to receive"); job_runner_unlock(); return;
+            }
+            g_recv_job = id;
+        }
+    }
     if (j->awaiting == 0) start_locked(j);
     job_runner_unlock();
 }
 
-void job_runner_on_binary_payload(const binary_hdr_t *h, const void *data)
+void job_runner_on_binary_chunk(const void *data, size_t len)
 {
-    int ok = cache_store(h->name, h->sha1, data, (size_t)h->size) == 0;    /* cache it even if the job is gone */
     job_runner_lock();
-    job_t *j = job_runner_find_locked(h->job_id);
-    if (j && j->state == JS_PENDING) {
-        if (ok) job_runner_mark_ready_locked(j, AWAIT_BINARY);
-        else    fail_pending_locked(j, RES_FAILED, "received binary failed verification");
+    job_t *j = job_runner_find_locked(g_recv_job);
+    if (!j || j->state != JS_PENDING || !j->bin_buf) { job_runner_unlock(); return; }   /* cancelled meanwhile */
+    if (j->bin_got + len > j->binary_size) { fail_pending_locked(j, "binary larger than announced"); job_runner_unlock(); return; }
+    memcpy(j->bin_buf + j->bin_got, data, len);
+    j->bin_got += len;
+
+    if (j->bin_got == j->binary_size) {                                   /* complete: hash, cache, go */
+        sha1_buf_hex(j->bin_buf, (size_t)j->binary_size, j->sha1);
+        int ok = cache_store(j->path, j->sha1, j->bin_buf, (size_t)j->binary_size) == 0;
+        free(j->bin_buf); j->bin_buf = NULL;
+        if (!ok) { fail_pending_locked(j, "could not store received binary in cache"); job_runner_unlock(); return; }
+        j->awaiting &= ~AWAIT_BINARY;
+        start_locked(j);
     }
     job_runner_unlock();
 }
 
-void job_runner_on_binary_cached(const binary_cached_t *b)
+void job_runner_on_binary_cached(const msg_binary_ref_t *b)
 {
+    int32_t id = (int32_t)ntohl(b->job_id);
+    char sha[PROTO_SHA1_HEX];
+    memcpy(sha, b->sha1, sizeof sha); sha[sizeof sha - 1] = '\0';
+
     job_runner_lock();
-    job_t *j = job_runner_find_locked(b->job_id);
-    if (j && j->state == JS_PENDING) {
-        if (cache_has(b->sha1)) {
-            job_runner_mark_ready_locked(j, AWAIT_BINARY);
+    job_t *j = job_runner_find_locked(id);
+    if (j && j->state == JS_PENDING && (j->awaiting & AWAIT_BINARY)) {
+        if (cache_has(sha)) {
+            util_strlcpy(j->sha1, sha, sizeof j->sha1);
+            j->awaiting &= ~AWAIT_BINARY;
+            start_locked(j);
         } else {                                                            /* file vanished: ask for a re-send */
-            wlog("Job %d: cached binary %s is gone, requesting full transfer", b->job_id, b->sha1);
-            binary_cached_t need = { b->job_id, {0} };
-            util_strlcpy(need.sha1, b->sha1, sizeof need.sha1);
+            wlog("Job %d: cached binary %s is gone, requesting full transfer", id, sha);
+            msg_binary_ref_t need;
+            memset(&need, 0, sizeof need);
+            need.job_id = htonl((uint32_t)id);
+            util_strlcpy(need.sha1, sha, sizeof need.sha1);
             worker_send(MSG_NEED_BINARY, &need, sizeof need);
         }
     }
@@ -250,8 +320,8 @@ void job_runner_on_cancel(int job_id, uint32_t reason)
     if (!j) { job_runner_unlock(); return; }
 
     if (j->state == JS_PENDING) {                                           /* never started */
-        uint32_t st = reason == CANCEL_PREEMPT ? RES_PREEMPTED : reason == CANCEL_MIGRATE ? RES_MIGRATED : RES_CANCELLED;
-        send_result(job_id, st, "Stopped before start", NULL, -1, 0);
+        send_stopped(job_id, reason == CANCEL_PREEMPT ? STOP_PREEMPTED : reason == CANCEL_MIGRATE ? STOP_MIGRATED : STOP_CANCELLED,
+                     "Stopped before start");
         util_rm_rf(j->workdir);
         free_slot_locked(j);
     } else if (j->state == JS_RUNNING && j->kill_reason == KILL_NONE) {

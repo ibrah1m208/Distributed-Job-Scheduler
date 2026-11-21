@@ -7,6 +7,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "common/proto_ext.h"
 #include "common/util.h"
 #include "worker/job_runner.h"
 #include "worker/register.h"
@@ -22,7 +23,7 @@ void drain_begin(const char *source)
     int expected = 0;
     if (!__atomic_compare_exchange_n(&g_worker.draining, &expected, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
         return;                                              /* already draining */
-    g_worker.state = WS_DRAINING;
+    g_worker.state = WORKER_DRAINING;
     wlog("Draining initiated locally (%s).", source);
     worker_send(MSG_DRAIN, NULL, 0);                         /* scheduler marks us DRAINING */
 }

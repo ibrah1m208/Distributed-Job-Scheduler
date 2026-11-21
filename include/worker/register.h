@@ -3,9 +3,7 @@
 /* Section 2B/2C (worker side): shared worker context, discovery, registration. */
 #include <pthread.h>
 #include <stdint.h>
-#include "common/proto.h"
-
-typedef enum { WS_CONNECTING = 0, WS_ALIVE, WS_DRAINING, WS_STOPPED } worker_state_t;
+#include "common/proto.h"      /* worker_state_t (WORKER_ALIVE / WORKER_DRAINING / ...) */
 
 typedef struct {
     uint32_t id;                 /* 0 until the scheduler assigns one */
@@ -31,7 +29,7 @@ void wlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* Clamp cores/RAM to the machine, warning on each clamp. */
 void register_clamp_resources(worker_ctx_t *w);
-/* UDP discovery, then CLI fallback. -1 if neither works (error already printed). */
+/* UDP discovery (TODO: net.h has no discovery helper yet), then CLI fallback. -1 if neither works (error already printed). */
 int  register_find_scheduler(worker_ctx_t *w);
 /* find + connect + REGISTER handshake; sets id, sock, conn_up. 0 / -1. */
 int  register_with_scheduler(worker_ctx_t *w);

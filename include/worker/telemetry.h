@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-/* Per-job record inside a heartbeat. Member 2: serialize/copy this into proto.h. */
+/* Host-order per-job record; heartbeat.c converts it to msg_job_telemetry_t (proto_ext.h). */
 typedef struct {
     uint64_t rss_kb;          /* current resident memory */
     uint64_t peak_rss_kb;     /* highest rss_kb seen */
@@ -13,14 +13,6 @@ typedef struct {
     int32_t  job_id;
     uint32_t pad;
 } job_telemetry_t;
-
-/* Heartbeat payload = heartbeat_hdr_t followed by n_jobs * job_telemetry_t. */
-typedef struct {
-    uint32_t cpu_load_pct;    /* 0..100, see telemetry_cpu_load_pct() */
-    uint32_t running_jobs;
-    uint32_t n_jobs;
-    uint32_t pad;
-} heartbeat_hdr_t;
 
 /* Raw read from the OS (/proc on Linux, proc_pidinfo on macOS). 0 / -1. */
 int telemetry_sample(pid_t pid, job_telemetry_t *out);

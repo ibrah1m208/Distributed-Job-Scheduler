@@ -1,6 +1,7 @@
 #ifndef WORKER_OUTPUT_H
 #define WORKER_OUTPUT_H
 /* Section 5B: incremental capture of <workdir>/output.log (~500 ms). */
+#include "common/proto_ext.h"   /* PROTO_OUT_CHUNK */
 #include "worker/job_runner.h"
 
 #define OUTPUT_POLL_MS 500

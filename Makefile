@@ -1,19 +1,20 @@
-CC      = gcc
-CFLAGS  ?= -Wall -Wextra -pedantic -std=gnu11 -g -pthread
-CFLAGS  += -Iinclude
-CFLAGS  += -MMD -MP
-LDFLAGS ?= -pthread
+
+CC = gcc
+CFLAGS = -Wall -Wextra -pedantic -std=gnu11 -g -pthread
+CFLAGS += -Iinclude -Iinclude/common -Iinclude/scheduler -Iinclude/worker -Iinclude/client
+CFLAGS += -MMD -MP
+LDFLAGS = -pthread
 
 # Output binaries
 BIN_DIR       = .
 SCHEDULER_BIN = $(BIN_DIR)/scheduler
-WORKER_BIN    = $(BIN_DIR)/worker
-CLIENT_BIN    = $(BIN_DIR)/client
+WORKER_BIN = $(BIN_DIR)/worker
+CLIENT_BIN = $(BIN_DIR)/client
 
 # Object directory
 OBJ_DIR = obj
 
-# Sources
+# Common sources
 COMMON_SRCS = \
 	src/common/discovery.c \
 	src/common/log.c \
@@ -21,6 +22,7 @@ COMMON_SRCS = \
 	src/common/sha1.c \
 	src/common/util.c
 
+# Scheduler sources
 SCHEDULER_SRCS = \
 	$(COMMON_SRCS) \
 	src/scheduler/cache_map.c \
@@ -41,6 +43,7 @@ SCHEDULER_SRCS = \
 	src/scheduler/worker_handler.c \
 	src/scheduler/worker_table.c
 
+# Worker sources
 WORKER_SRCS = \
 	$(COMMON_SRCS) \
 	src/worker/cache.c \
@@ -55,6 +58,7 @@ WORKER_SRCS = \
 	src/worker/register.c \
 	src/worker/telemetry.c
 
+# Client sources
 CLIENT_SRCS = \
 	$(COMMON_SRCS) \
 	src/client/commands.c \
@@ -63,44 +67,45 @@ CLIENT_SRCS = \
 	src/client/login.c \
 	src/client/main.c
 
-# Objects: src/foo/bar.c -> obj/foo/bar.o
-SCHEDULER_OBJS = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SCHEDULER_SRCS))
-WORKER_OBJS    = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(WORKER_SRCS))
-CLIENT_OBJS    = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(CLIENT_SRCS))
+# Objects
+SCHEDULER_OBJS = $(patsubst src/%.c, $(OBJ_DIR)/\%.o, $(SCHEDULER_SRCS))
+WORKER_OBJS    = $(patsubst src/%.c, $(OBJ_DIR)/\%.o, $(WORKER_SRCS))
+CLIENT_OBJS    = $(patsubst src/%.c, $(OBJ_DIR)/\%.o, $(CLIENT_SRCS))
 
-ALL_OBJS = $(sort $(SCHEDULER_OBJS) $(WORKER_OBJS) $(CLIENT_OBJS))
+ALL_OBJS = $(sort$(SCHEDULER_OBJS) $(WORKER_OBJS)$(CLIENT_OBJS))
 DEPS     = $(ALL_OBJS:.o=.d)
 
 .PHONY: all clean
 
-all: $(SCHEDULER_BIN) $(WORKER_BIN) $(CLIENT_BIN)
+all: $(SCHEDULER_BIN) $(WORKER_BIN)$(CLIENT_BIN)
 
 # Link Scheduler
-$(SCHEDULER_BIN): $(SCHEDULER_OBJS)
+$(SCHEDULER_BIN):$(SCHEDULER_OBJS)
 	@mkdir -p $(BIN_DIR)
 	$(CC) $(SCHEDULER_OBJS) -o $@ $(LDFLAGS)
 	@echo "Built $@"
 
 # Link Worker
-$(WORKER_BIN): $(WORKER_OBJS)
+$(WORKER_BIN):$(WORKER_OBJS)
 	@mkdir -p $(BIN_DIR)
 	$(CC) $(WORKER_OBJS) -o $@ $(LDFLAGS)
 	@echo "Built $@"
 
 # Link Client
-$(CLIENT_BIN): $(CLIENT_OBJS)
+$(CLIENT_BIN):$(CLIENT_OBJS)
 	@mkdir -p $(BIN_DIR)
 	$(CC) $(CLIENT_OBJS) -o $@ $(LDFLAGS)
 	@echo "Built $@"
 
-# Compile C source files
+# Compile source files into object files
 $(OBJ_DIR)/%.o: src/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-# Include compiler-generated dependency files
+# Include automatically generated dependencies
 -include $(DEPS)
 
+# Remove build artifacts
 clean:
 	rm -rf $(OBJ_DIR) $(SCHEDULER_BIN) $(WORKER_BIN) $(CLIENT_BIN)
 	@echo "Cleaned build artifacts."

@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+uint64_t    util_hton64(uint64_t v);                /* host -> network byte order */
+uint64_t    util_ntoh64(uint64_t v);
 uint64_t    util_now_ms(void);                      /* CLOCK_MONOTONIC, ms */
 void        util_sleep_ms(unsigned ms);             /* EINTR-safe sleep */
 size_t      util_strlcpy(char *dst, const char *src, size_t cap);
