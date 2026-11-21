@@ -181,8 +181,10 @@ static void start_locked(job_t *j)
     if (limits_prepare_workdir(j->job_id, j->workdir, sizeof j->workdir) < 0) {
         fail_pending_locked(j, "could not create job directory"); return;
     }
-    snprintf(j->logpath,  sizeof j->logpath,  "%s/output.log",  j->workdir);
-    snprintf(j->ckpt_dir, sizeof j->ckpt_dir, "%s/checkpoint", j->workdir);
+    if (snprintf(j->logpath,  sizeof j->logpath,  "%s/output.log", j->workdir) >= (int)sizeof j->logpath ||
+    snprintf(j->ckpt_dir, sizeof j->ckpt_dir, "%s/checkpoint", j->workdir) >= (int)sizeof j->ckpt_dir) {
+    fail_pending_locked(j, "job directory path too long"); return;
+    }
 
     if (j->is_path_cmd) {
         util_strlcpy(j->exec_path, j->path, sizeof j->exec_path);          /* execvp finds it in PATH */
