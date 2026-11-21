@@ -1,0 +1,11 @@
+# build output
+obj/
+
+# compiled binaries (Makefile puts them in the repo root)
+/scheduler
+/worker
+/client
+/test_scheduler_core
+
+# local backups
+*.bak
