@@ -80,6 +80,7 @@ typedef struct job {
     uint64_t    page_faults;
 
     /* Intrusive list links */
+    bool        in_queue;          /* true while linked into job_queue (guards double-push) */
     struct job *queue_next;
     struct job *table_next;
 } job_t;
@@ -127,6 +128,15 @@ double job_elapsed_sec(const struct timespec *from, const struct timespec *to);
 /* ---- internal helpers (caller holds job_table_lock) ---- */
 job_t *job_table_find(uint32_t job_id);
 void   job_set_state(job_t *job, job_state_t new_state, const char *reason);
+
+/* Allocate a job with the next id (1, 2, 3, ...) and insert it into the table. State is QUEUED but
+ * the job is NOT put in the queue: the caller decides (dependencies -> WAITING, else job_queue_push).
+ * Caller holds job_table_lock. Returns NULL on bad args / out of memory. */
+job_t *job_table_create(const job_spec_t *spec, const char *user);
+
+/* Visit every job (any state, unspecified order). fn must not create or destroy jobs.
+ * Caller holds job_table_lock. */
+void   job_table_foreach(void (*fn)(job_t *job, void *arg), void *arg);
 
 /* ---- called by Member 2's client_handler ---- */
 /* Single submit entry point: handles -every (cron), -depends-on (WAITING), queue-full.
