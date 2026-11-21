@@ -20,6 +20,7 @@
 #include "common/proto.h"
 /* TODO (later): #include "client/commands.h", "client/events.h", "client/follow.h" */
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -29,6 +30,7 @@
 #include <unistd.h>
 
 #define CLIENT_TAG "Client"
+#define RECONNECT_ATTEMPTS 5
 
 typedef struct {
     char     fallback_ip[64];       /* "" = no fallback given */
@@ -47,133 +49,231 @@ static void usage(const char *prog)
 /* Same rules as scheduler/main.c: strtol + endptr, 1..65535. */
 static int parse_port(const char *s, uint16_t *out)
 {
-    /* TODO: copy the logic from scheduler/main.c (or move both into util.c
-     *       so it isn't duplicated — ask Member 1, util.c is theirs). */
-    (void)s; (void)out;
-    return -1;
+    char *end;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+
+    /* Reject overflow, empty input, trailing junk, and out-of-range values. */
+    if (errno || end == s || *end || v < 1 || v > 65535)
+        return -1;
+
+    *out = (uint16_t)v;
+    return 0;
 }
 
 static int parse_args(int argc, char **argv, client_args_t *a)
 {
-    /* TODO:
-     *  1. a->discovery_port = DEFAULT_DISCOVERY_PORT; everything else zero.
-     *  2. Walk argv with i = 1:
-     *       "-user" + value           -> must pass login_username_valid(), else -1
-     *       "-discovery-port" + value -> parse_port()
-     *       anything not starting with '-':
-     *           first such arg  = fallback ip   (check with inet_pton, or leave it
-     *                                            to net_connect_tcp to fail)
-     *           second such arg = fallback port (parse_port)
-     *           a third one     -> -1
-     *       unknown flag / missing value -> -1
-     *  3. IP given without port (or the reverse) -> -1. Both or neither.
-     */
-    (void)argc; (void)argv; (void)a;
-    return -1;
+    memset(a, 0, sizeof *a);
+    a->discovery_port = DEFAULT_DISCOVERY_PORT;
+
+    int positional = 0;                     /* how many non-flag args seen so far */
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-user") == 0 && i + 1 < argc) {
+            const char *name = argv[++i];
+            if (!login_username_valid(name))
+                return -1;
+            snprintf(a->username, sizeof a->username, "%s", name);
+        }
+        else if (strcmp(argv[i], "-discovery-port") == 0 && i + 1 < argc) {
+            if (parse_port(argv[++i], &a->discovery_port) < 0)
+                return -1;
+        }
+        else if (argv[i][0] != '-') {
+            if (positional == 0) {
+                /* Fallback IP: validate now so a typo fails fast. */
+                struct in_addr tmp;
+                if (inet_pton(AF_INET, argv[i], &tmp) != 1)
+                    return -1;
+                snprintf(a->fallback_ip, sizeof a->fallback_ip, "%s", argv[i]);
+            } else if (positional == 1) {
+                if (parse_port(argv[i], &a->fallback_port) < 0)
+                    return -1;
+            } else {
+                return -1;                  /* third positional arg */
+            }
+            positional++;
+        }
+        else {
+            return -1;                      /* unknown flag or missing value */
+        }
+    }
+
+    /* IP and port come as a pair: both or neither. */
+    if (positional == 1)
+        return -1;
+    return 0;
 }
 
 /* Discovery first, fallback second, then TCP connect.
- * Returns the connected fd, or -1. Used at startup AND on every reconnect
- * (PDF 2C: "Run discovery at startup, and again whenever the connection drops"). */
+ * Returns the connected fd, or -1. Used at startup AND on every reconnect*/
 static int connect_to_scheduler(const client_args_t *a)
 {
-    /* TODO:
-     *  1. char ip[64]; uint16_t port;
-     *     if (discovery_resolve(a->discovery_port,
-     *                           a->fallback_ip[0] ? a->fallback_ip : NULL, a->fallback_port,
-     *                           CLIENT_TAG, ip, sizeof ip, &port) < 0) return -1;
-     *  2. fd = net_connect_tcp(ip, port); if (fd < 0) print why, return -1.
-     *  3. printf("[Client] Connected to Scheduler.\n"); return fd;
-     */
-    (void)a;
-    return -1;
+    char ip[64];
+    uint16_t port;
+
+    if (discovery_resolve(a->discovery_port,
+                          a->fallback_ip[0] ? a->fallback_ip : NULL, a->fallback_port,
+                          CLIENT_TAG, ip, sizeof ip, &port) < 0)
+        return -1;
+
+    int fd = net_connect_tcp(ip, port);
+    if (fd < 0) {
+        fprintf(stderr, "[Client] ERROR: cannot connect to %s:%u: %s\n",
+                ip, (unsigned)port, strerror(errno));
+        return -1;
+    }
+
+    printf("[Client] Connected to Scheduler.\n");
+    return fd;
 }
 
 /* After the connection drops: reconnect + resend the SAME username, no prompt.
  * Returns new fd or -1 (give up -> exit). */
 static int reconnect(const client_args_t *a, const char *username)
 {
-    /* TODO:
-     *  1. printf("[Client] Connection to scheduler lost. Reconnecting...\n");
-     *  2. Try a few times (e.g. 5, with sleep(1) between — only this
-     *     single-threaded client waits, nothing else is blocked):
-     *       fd = connect_to_scheduler(a);
-     *       if (fd >= 0 && login_send_hello(fd, username) == 0) return fd;
-     *       if (fd >= 0) close(fd);
-     *  3. return -1.
-     */
-    (void)a; (void)username;
+    printf("[Client] Connection to scheduler lost. Reconnecting...\n");
+
+    for (int attempt = 1; attempt <= RECONNECT_ATTEMPTS; attempt++) {
+        int fd = connect_to_scheduler(a);
+        if (fd >= 0 && login_send_hello(fd, username) == 0)
+            return fd;
+        if (fd >= 0)
+            close(fd);
+
+        /* Only this single-threaded client waits; nothing else is blocked. */
+        if (attempt < RECONNECT_ATTEMPTS)
+            sleep(1);
+    }
     return -1;
 }
 
 static void print_prompt(void)
 {
-    /* TODO: printf("client> "); fflush(stdout); */
+    printf("client> ");
+    fflush(stdout);
+}
+
+/* Print one message from the scheduler (a reply or an async event).
+ * TEMP: basic printing until commands.c / events.c take over. */
+static void handle_server_msg(const msg_header_t *h, char *buf)
+{
+    buf[h->len] = '\0';                     /* buf has room for len + 1 */
+
+    if (h->type == MSG_TEXT_RESP || h->type == MSG_EVENT) {
+        /* Preformatted text; add a newline only if it lacks one. */
+        printf("%s%s", buf, (h->len > 0 && buf[h->len - 1] == '\n') ? "" : "\n");
+    }
+    else if (h->type == MSG_ERROR && h->len == sizeof(msg_error_t)) {
+        msg_error_t *e = (msg_error_t *)buf;
+        e->msg[REASON_MAX_LEN - 1] = '\0';  /* network data: force termination */
+        printf("Error: %s\n", e->msg);
+    }
+    /* TODO (commands.c / events.c): MSG_SUBMIT_RESP, MSG_LOG_CHUNK, ... */
 }
 
 int main(int argc, char **argv)
 {
-    /* TODO:
-     *  1. log_set_default_tag(CLIENT_TAG);
-     *     signal(SIGPIPE, SIG_IGN);       // dead scheduler must not kill us on write
-     *
-     *  2. client_args_t args; if (parse_args(argc, argv, &args) < 0) { usage(); exit 1; }
-     *
-     *  3. int fd = connect_to_scheduler(&args);
-     *     if (fd < 0) { fprintf(stderr, "[Client] ERROR: ..."); exit 1; }
-     *
-     *  4. Username (AFTER "Connected to Scheduler.", matching the PDF order):
-     *       char user[USERNAME_MAX_LEN + 1];
-     *       if (args.username[0]) copy it;                 // -user: skip the prompt
-     *       else if (login_prompt_username(user, sizeof user) < 0) exit 0;   // Ctrl+D
-     *
-     *  5. if (login_send_hello(fd, user) < 0) { error; exit 1; }
-     *     printf("Logged in as %s.\n\n", user);
-     *
-     *  6. Main loop:
-     *       print_prompt();
-     *       for (;;) {
-     *           struct pollfd p[2] = { { STDIN_FILENO, POLLIN, 0 }, { fd, POLLIN, 0 } };
-     *           if (poll(p, 2, -1) < 0) { if (errno == EINTR) continue; break; }
-     *
-     *           // a) Scheduler sent something (reply OR async [Event])
-     *           if (p[1].revents & (POLLIN | POLLHUP | POLLERR)) {
-     *               msg_header_t h; char buf[PROTO_MAX_PAYLOAD?];   // static/heap, not stack!
-     *               int r = net_recv_msg(fd, &h, buf, sizeof buf);
-     *               if (r <= 0) {                     // closed or garbage
-     *                   close(fd);
-     *                   fd = reconnect(&args, user);
-     *                   if (fd < 0) { fprintf(stderr, "[Client] Giving up.\n"); break; }
-     *                   print_prompt(); continue;
-     *               }
-     *               // Erase the half-typed prompt line, print, then redraw:
-     *               //   printf("\r\033[K");   then handle, then print_prompt();
-     *               // TODO (commands.c / events.c):
-     *               //   MSG_TEXT_RESP / MSG_SUBMIT_RESP / MSG_ERROR -> print reply
-     *               //   MSG_EVENT                                  -> print "[Event] ..."
-     *           }
-     *
-     *           // b) User typed a line
-     *           if (p[0].revents & (POLLIN | POLLHUP)) {
-     *               char line[1024];
-     *               if (!fgets(line, sizeof line, stdin)) break;     // Ctrl+D -> quit
-     *               strip '\n'; skip empty lines (just print_prompt()).
-     *               "exit" / "quit" -> break.
-     *               // TODO (commands.c): commands_handle(fd, line);
-     *               //   It only SENDS the request; the reply arrives in (a),
-     *               //   so events are never missed while waiting.
-     *               print_prompt();
-     *           }
-     *       }
-     *
-     *  7. close(fd); return 0;
-     *
-     *  NOTE: mixing fgets() (buffered stdin) with poll() is fine for line input
-     *        in a terminal; if you later see "stuck" input, switch stdin reads to
-     *        read(STDIN_FILENO, ...) with your own line buffer.
-     */
-    (void)argc; (void)argv;
-    (void)usage; (void)parse_port; (void)parse_args;
-    (void)connect_to_scheduler; (void)reconnect; (void)print_prompt;
-    return 0;
+    log_set_default_tag(CLIENT_TAG);
+    signal(SIGPIPE, SIG_IGN);               /* dead scheduler must not kill us on write */
+
+    client_args_t args;
+    if (parse_args(argc, argv, &args) < 0) {
+        usage(argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    int fd = connect_to_scheduler(&args);
+    if (fd < 0) {
+        fprintf(stderr, "[Client] ERROR: could not reach the scheduler.\n");
+        return EXIT_FAILURE;
+    }
+
+    /* Username comes AFTER "Connected to Scheduler.", matching the PDF order. */
+    char user[USERNAME_MAX_LEN + 1];
+    if (args.username[0]) {
+        snprintf(user, sizeof user, "%s", args.username);   /* -user: skip the prompt */
+    } else if (login_prompt_username(user, sizeof user) < 0) {
+        close(fd);                          /* Ctrl+D at the prompt */
+        return EXIT_SUCCESS;
+    }
+
+    if (login_send_hello(fd, user) < 0) {
+        fprintf(stderr, "[Client] ERROR: login failed.\n");
+        close(fd);
+        return EXIT_FAILURE;
+    }
+    printf("Logged in as %s.\n\n", user);
+
+    /* Payloads can be up to 1 MB: static, not on the stack. +1 for the '\0'. */
+    static char buf[PROTO_MAX_PAYLOAD + 1];
+
+    char  *line = NULL;                     /* getline buffer, reused every line */
+    size_t cap  = 0;
+
+    print_prompt();
+    for (;;) {
+        /* Wait on both: the user can type while events arrive at any time. */
+        struct pollfd p[2] = {
+            { .fd = STDIN_FILENO, .events = POLLIN },
+            { .fd = fd,           .events = POLLIN },
+        };
+        if (poll(p, 2, -1) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        /* a) Scheduler sent something (reply OR async [Event]). */
+        if (p[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            msg_header_t h;
+            int r = net_recv_msg(fd, &h, buf, PROTO_MAX_PAYLOAD);
+
+            printf("\r\033[K");             /* erase the half-typed prompt line */
+
+            if (r <= 0) {                   /* closed or garbage */
+                close(fd);
+                fd = reconnect(&args, user);
+                if (fd < 0) {
+                    fprintf(stderr, "[Client] Giving up.\n");
+                    break;
+                }
+                print_prompt();
+                continue;                   /* p[] refers to the old fd: poll again */
+            }
+
+            handle_server_msg(&h, buf);
+            print_prompt();                 /* redraw */
+        }
+
+        /* b) User typed a line. */
+        if (p[0].revents & (POLLIN | POLLHUP)) {
+            ssize_t n = getline(&line, &cap, stdin);
+            if (n < 0) {                    /* Ctrl+D: quit */
+                printf("\n");
+                break;
+            }
+
+            /* Strip trailing '\n' / '\r'. */
+            while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+                line[--n] = '\0';
+
+            if (n == 0) {                   /* empty line: just show the prompt again */
+                print_prompt();
+                continue;
+            }
+            if (strcmp(line, "exit") == 0 || strcmp(line, "quit") == 0)
+                break;
+
+            /* TODO (commands.c): commands_handle(fd, line);
+             *   It only SENDS the request; the reply arrives in (a),
+             *   so events are never missed while waiting. */
+            printf("TEMP: commands not implemented yet (got '%s')\n", line);
+            print_prompt();
+        }
+    }
+
+    free(line);
+    if (fd >= 0)
+        close(fd);
+    return EXIT_SUCCESS;
 }
