@@ -13,12 +13,13 @@
  * printf, not log_line(): Section 7's timestamps apply to scheduler/worker logs.
  * (discovery_resolve() still logs its own lines via log_line with tag "Client".)
  */
+#include "client/commands.h"
 #include "client/login.h"
 #include "common/discovery.h"
 #include "common/log.h"
 #include "common/net.h"
 #include "common/proto.h"
-/* TODO (later): #include "client/commands.h", "client/events.h", "client/follow.h" */
+/* TODO (later): #include "client/events.h", "client/follow.h" */
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -154,22 +155,19 @@ static void print_prompt(void)
     fflush(stdout);
 }
 
-/* Print one message from the scheduler (a reply or an async event).
- * TEMP: basic printing until commands.c / events.c take over. */
+/* Print one message from the scheduler (a reply or an async event). */
 static void handle_server_msg(const msg_header_t *h, char *buf)
 {
-    buf[h->len] = '\0';                     /* buf has room for len + 1 */
+    /* Replies: MSG_SUBMIT_RESP, MSG_TEXT_RESP, MSG_ERROR. */
+    if (commands_print_reply(h, buf))
+        return;
 
-    if (h->type == MSG_TEXT_RESP || h->type == MSG_EVENT) {
-        /* Preformatted text; add a newline only if it lacks one. */
+    if (h->type == MSG_EVENT) {
+        /* TEMP until events.c: print the "[Event] ..." line as-is. */
+        buf[h->len] = '\0';                 /* buf has room for len + 1 */
         printf("%s%s", buf, (h->len > 0 && buf[h->len - 1] == '\n') ? "" : "\n");
     }
-    else if (h->type == MSG_ERROR && h->len == sizeof(msg_error_t)) {
-        msg_error_t *e = (msg_error_t *)buf;
-        e->msg[REASON_MAX_LEN - 1] = '\0';  /* network data: force termination */
-        printf("Error: %s\n", e->msg);
-    }
-    /* TODO (commands.c / events.c): MSG_SUBMIT_RESP, MSG_LOG_CHUNK, ... */
+    /* TODO (follow.c): MSG_LOG_CHUNK. Anything else is ignored. */
 }
 
 int main(int argc, char **argv)
@@ -261,13 +259,25 @@ int main(int argc, char **argv)
                 print_prompt();
                 continue;
             }
-            if (strcmp(line, "exit") == 0 || strcmp(line, "quit") == 0)
+
+            /* Only SENDS the request; the reply arrives in (a),
+             * so events are never missed while waiting. */
+            cmd_result_t res = commands_handle(fd, line);
+
+            if (res == CMD_QUIT)            /* "exit" / "quit" */
                 break;
 
-            /* TODO (commands.c): commands_handle(fd, line);
-             *   It only SENDS the request; the reply arrives in (a),
-             *   so events are never missed while waiting. */
-            printf("TEMP: commands not implemented yet (got '%s')\n", line);
+            if (res == CMD_CONN_ERR) {      /* send failed: connection is gone */
+                close(fd);
+                fd = reconnect(&args, user);
+                if (fd < 0) {
+                    fprintf(stderr, "[Client] Giving up.\n");
+                    break;
+                }
+            }
+            /* TODO (follow.c): CMD_FOLLOW -> enter follow mode.
+             *   Until then it behaves like CMD_SENT: chunks print via (a). */
+
             print_prompt();
         }
     }
