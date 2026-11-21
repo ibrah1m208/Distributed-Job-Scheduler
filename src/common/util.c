@@ -12,6 +12,22 @@
 #include <time.h>
 #include <unistd.h>
 
+uint64_t util_hton64(uint64_t v)
+{
+    uint8_t b[8]; uint64_t r;
+    for (int i = 0; i < 8; i++) b[i] = (uint8_t)(v >> (56 - 8 * i));
+    memcpy(&r, b, 8);
+    return r;
+}
+
+uint64_t util_ntoh64(uint64_t v)
+{
+    uint8_t b[8]; uint64_t r = 0;
+    memcpy(b, &v, 8);
+    for (int i = 0; i < 8; i++) r = (r << 8) | b[i];
+    return r;
+}
+
 uint64_t util_now_ms(void)
 {
     struct timespec ts;
