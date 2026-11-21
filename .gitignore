@@ -1,5 +1,8 @@
 # build output
 obj/
+*.o
+*.d
+*.dSYM/
 
 # compiled binaries (Makefile puts them in the repo root)
 /scheduler
@@ -7,5 +10,20 @@ obj/
 /client
 /test_scheduler_core
 
+# runtime artifacts
+/cache/
+/cache_*/
+*.log
+core
+core.*
+
 # local backups
-*.bak
+*.bak*
+
+# editor / OS / tooling
+.vscode/
+.idea/
+*.swp
+.DS_Store
+.cache/
+compile_commands.json
