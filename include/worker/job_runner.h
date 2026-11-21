@@ -10,14 +10,17 @@
 #include <time.h>
 
 #include "common/proto.h"
+#include "common/proto_ext.h"
 #include "worker/diagnose.h"
 #include "worker/telemetry.h"
 
 #define JOB_SLOTS     64
 #define JOB_PATH_MAX  512
+#define MAX_BINARY_BYTES (1ull << 30)   /* refuse absurd transfers (held in RAM until verified + cached) */
 
-#define AWAIT_BINARY  0x1u     /* waiting for BINARY_PAYLOAD / BINARY_CACHED */
-#define AWAIT_CKPT    0x2u     /* waiting for CHECKPOINT_RESTORE */
+#define AWAIT_BINARY  0x1u     /* waiting for binary chunks / MSG_JOB_BINARY_CACHED */
+
+enum { CANCEL_USER = 0, CANCEL_PREEMPT = 1, CANCEL_MIGRATE = 2 };
 
 typedef enum { JS_FREE = 0, JS_PENDING, JS_RUNNING } job_slot_state_t;
 
@@ -25,18 +28,22 @@ typedef struct {
     job_slot_state_t state;
     int32_t  job_id;
     pid_t    pid;
-    uint32_t cores, ram_mb, time_sec, gpus;
+    uint32_t attempt;
+    uint32_t ram_mb, time_sec;
 
-    uint32_t binary_mode;
-    char     path[PROTO_PATH_MAX];          /* as submitted */
-    char     sha1[PROTO_SHA1_HEX];
+    int      is_path_cmd;                   /* bare command resolved through PATH */
+    uint64_t binary_size;                   /* bytes announced in MSG_JOB_ASSIGN */
+    uint8_t *bin_buf;                       /* chunks accumulate here until complete */
+    uint64_t bin_got;
+    char     path[PATH_MAX_LEN];            /* as submitted */
+    char     sha1[PROTO_SHA1_HEX];          /* set once the binary is verified/cached */
     uint32_t awaiting;                      /* AWAIT_* bits still outstanding */
     int      cache_ref;                     /* holds a cache_mark_used() reference */
 
     char     workdir[JOB_PATH_MAX];         /* /tmp/osn_job_<id> */
     char     logpath[JOB_PATH_MAX];         /* <workdir>/output.log */
     char     ckpt_dir[JOB_PATH_MAX];        /* <workdir>/checkpoint */
-    char     exec_path[JOB_PATH_MAX + PROTO_NAME_MAX]; /* what execvp() runs */
+    char     exec_path[JOB_PATH_MAX + PATH_MAX_LEN]; /* what execvp() runs */
 
     uint64_t start_ms, deadline_ms;         /* wall-clock enforcement */
     uint64_t last_sample_ms;
@@ -50,7 +57,7 @@ typedef struct {
     struct timespec ckpt_mtime;             /* checkpoint.c: last state mtime/inode seen */
     ino_t    ckpt_ino;
     uint32_t ckpt_seq;
-    void    *ckpt_data;                     /* pending restore data (until job starts) */
+    void    *ckpt_data;                     /* restored state, until the job starts */
     size_t   ckpt_len;
 
     job_telemetry_t telem;
@@ -62,14 +69,12 @@ void job_runner_unlock(void);
 job_t *job_runner_slot(int i);              /* 0 .. JOB_SLOTS-1 */
 job_t *job_runner_find_locked(int job_id);  /* NULL if unknown */
 
-/* Message handlers called from the main receive loop. */
-void job_runner_on_assign(const job_assign_t *a);
-void job_runner_on_binary_payload(const binary_hdr_t *h, const void *data);
-void job_runner_on_binary_cached(const binary_cached_t *b);
-void job_runner_on_cancel(int job_id, uint32_t reason);
-
-/* A prerequisite (AWAIT_*) arrived; starts the job once nothing is outstanding. */
-void job_runner_mark_ready_locked(job_t *j, uint32_t await_bit);
+/* Message handlers called from the main receive loop (payloads are still in NETWORK byte order). */
+void job_runner_on_assign(const msg_job_assign_t *a);
+void job_runner_on_binary_chunk(const void *data, size_t len);   /* chunks follow the most recent assign */
+void job_runner_on_binary_cached(const msg_binary_ref_t *b);
+void job_runner_on_cancel(int job_id, uint32_t reason);          /* CANCEL_* */
+void job_runner_reject(int job_id, const char *why);             /* tell scheduler we won't run it */
 
 int  job_runner_active_count(void);         /* pending + running */
 int  job_runner_snapshot_telemetry(job_telemetry_t *out, int max);
