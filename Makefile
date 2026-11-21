@@ -116,3 +116,27 @@ $(OBJ_DIR)/%.o: src/%.c
 clean:
 	rm -rf $(OBJ_DIR) $(SCHEDULER_BIN) $(WORKER_BIN) $(CLIENT_BIN)
 	@echo "Cleaned build artifacts."
+
+# ---- Member 3 core unit tests (added by setup_member3.sh) -----------------
+# Links only the scheduler core + common helpers: no sockets, no Member 2 code.
+CORE_TEST_SRCS = \
+	src/common/log.c src/common/util.c src/common/sha1.c \
+	src/scheduler/cache_map.c src/scheduler/checkpoint_store.c src/scheduler/cron.c \
+	src/scheduler/dependencies.c src/scheduler/job_queue.c src/scheduler/job_table.c \
+	src/scheduler/load_balance.c src/scheduler/preempt.c src/scheduler/quota.c \
+	src/scheduler/sched_policy.c
+CORE_TEST_OBJS = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(CORE_TEST_SRCS))
+TEST_BIN = ./test_scheduler_core
+
+.PHONY: test clean-tests
+
+test: $(TEST_BIN)
+	$(TEST_BIN)
+
+$(TEST_BIN): tests/test_scheduler_core.c $(CORE_TEST_OBJS)
+	$(CC) $(filter-out -MMD -MP,$(CFLAGS)) tests/test_scheduler_core.c $(CORE_TEST_OBJS) -o $@ $(LDFLAGS)
+
+clean-tests:
+	rm -f $(TEST_BIN)
+
+clean: clean-tests
