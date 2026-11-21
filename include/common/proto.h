@@ -25,6 +25,7 @@
 
 #define JOB_QUEUE_CAPACITY       1024          /* Section 4A: bounded queue */
 #define JOB_MAX_ATTEMPTS         3             /* Section 4C: retry limit (constant, not a flag) */
+#define JOB_PRIO_MAX             3             /* Section 3: submit flags*/
 
 #define HEARTBEAT_INTERVAL_SEC   2             /* Section 4C */
 #define HEARTBEAT_SUSPECT_MISSES 1

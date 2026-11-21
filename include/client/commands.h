@@ -18,6 +18,12 @@
 
 #include "common/proto.h"
 
+#define USAGE_NODES   "Usage: nodes"
+#define USAGE_SUBMIT  "Usage: submit <binary> -cores <n> -ram <MB> -time <sec> -prio <1-3> [-gpu <n>]"
+#define USAGE_STATUS  "Usage: status <job_id>"
+#define USAGE_LOGS    "Usage: logs <job_id> [-f]"
+#define USAGE_CANCEL  "Usage: cancel <job_id>"
+
 typedef enum {
     CMD_SENT = 0,       /* request sent; reply will arrive on the socket          */
     CMD_LOCAL,          /* handled locally (usage error, help, ...): nothing sent */

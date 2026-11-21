@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define MAX_ARGS 32
@@ -20,42 +21,67 @@
 /* ================================================================== */
 
 /* Split line into whitespace-separated words, in place.
- * Returns argc (0..max), or -1 if there are more than max words. */
+ * Returns argc (0..max), or -1 if there are more than max words.*/
 static int split_args(char *line, char **argv, int max)
 {
-    /* TODO:
-     *  1. Walk with strtok_r(line, " \t", &save) (or a manual loop).
-     *  2. Store each token in argv[argc++]; if argc would exceed max -> return -1.
-     *  3. Return argc.
-     *  (No quoting support needed: binary paths with spaces are out of scope.)
-     */
-    (void)line; (void)argv; (void)max;
+    int argc = 0;
+    char *save = NULL;
+
+    for (char *tok = strtok_r(line, " \t", &save); tok;
+         tok = strtok_r(NULL, " \t", &save)) {
+        if (argc == max)
+            return -1;
+        argv[argc++] = tok;
+    }
+    return argc;
+}
+
+/* Digits only, value 0..max. Returns 0 and fills *out, or -1. */
+static int parse_uint0(const char *s, uint32_t max, uint32_t *out)
+{
+    /* strtoul would accept "+4", " 4" and even "-2" (wrapping it). */
+    if (!isdigit((unsigned char)s[0]))
+        return -1;
+
+    char *end;
+    errno = 0;
+    unsigned long v = strtoul(s, &end, 10);
+    if (errno || *end != '\0' || v > max)
+        return -1;
+
+    *out = (uint32_t)v;
     return 0;
 }
 
 /* Strict positive integer: digits only, 1..max. Returns 0 and fills *out, or -1.
- * (strtol + endptr, like parse_port — "4abc", "-2", "" are rejected.) */
+ * ("4abc", "-2", "", "0" are rejected.) */
 static int parse_uint(const char *s, uint32_t max, uint32_t *out)
 {
-    /* TODO:
-     *  1. Reject if !isdigit((unsigned char)s[0])   (strtol would accept "+4", " 4").
-     *  2. errno = 0; v = strtoul(s, &end, 10);
-     *  3. Reject errno, *end != '\0', v == 0, v > max.
-     *  4. *out = (uint32_t)v; return 0;
-     */
-    (void)s; (void)max; (void)out;
-    return -1;
+    uint32_t v;
+    if (parse_uint0(s, max, &v) < 0 || v == 0)
+        return -1;
+    *out = v;
+    return 0;
 }
 
 /* Parse "<job_id>" for status / logs / cancel. Prints usage on error. */
 static int parse_job_id(int argc, char **argv, const char *usage, uint32_t *id)
 {
-    /* TODO:
-     *  1. argc must be >= 2 (argv[0] is the command), else print usage, return -1.
-     *  2. parse_uint(argv[1], UINT32_MAX, id) else print "Invalid job ID", return -1.
-     */
-    (void)argc; (void)argv; (void)usage; (void)id;
-    return -1;
+    if (argc < 2) {
+        printf("%s\n", usage);
+        return -1;
+    }
+    if (parse_uint(argv[1], UINT32_MAX, id) < 0) {
+        printf("Invalid job ID: %s\n", argv[1]);
+        return -1;
+    }
+    return 0;
+}
+
+/* Send a request; a failed send means the connection is gone. */
+static cmd_result_t send_req(int fd, uint16_t type, const void *payload, uint32_t len)
+{
+    return net_send_msg(fd, type, payload, len) < 0 ? CMD_CONN_ERR : CMD_SENT;
 }
 
 /* ================================================================== */
@@ -64,97 +90,191 @@ static int parse_job_id(int argc, char **argv, const char *usage, uint32_t *id)
 
 static cmd_result_t cmd_nodes(int fd, int argc, char **argv)
 {
-    /* TODO:
-     *  1. argc != 1 -> print "Usage: nodes", return CMD_LOCAL.
-     *  2. net_send_msg(fd, MSG_NODES_REQ, NULL, 0) < 0 -> CMD_CONN_ERR.
-     *  3. return CMD_SENT.   (Scheduler replies with MSG_TEXT_RESP: the table.)
-     */
-    (void)fd; (void)argc; (void)argv;
-    return CMD_LOCAL;
+    (void)argv;
+    if (argc != 1) {
+        printf("%s\n", USAGE_NODES);
+        return CMD_LOCAL;
+    }
+    /* Scheduler replies with MSG_TEXT_RESP: the table. */
+    return send_req(fd, MSG_NODES_REQ, NULL, 0);
 }
 
 static cmd_result_t cmd_submit(int fd, int argc, char **argv)
 {
-    /* TODO:
-     *  usage: "submit <binary> -cores <n> -ram <MB> -time <sec> -prio <1-3> [-gpu <n>]"
-     *
-     *  1. argc < 2 -> usage, CMD_LOCAL.
-     *
-     *  2. Binary (PDF Section 3 + Intro "Binary transfer"):
-     *     - Contains a '/'  -> it's a path. The SCHEDULER reads the file, and its
-     *       working directory differs from ours, so send an ABSOLUTE path:
-     *         realpath(argv[1], abs)  (fails -> "No such file: ...", CMD_LOCAL)
-     *         access(abs, R_OK) != 0  -> "Cannot read ...", CMD_LOCAL
-     *     - No '/' (e.g. "ls") -> bare command name, send as-is; the worker
-     *       runs it from PATH and nothing is transferred.
-     *     - Result must fit in msg_submit_t.binary (PATH_MAX_LEN incl. '\0').
-     *
-     *  3. Flags, i = 2 .. argc-1, each needs a value (i + 1 < argc):
-     *       -cores <n>   required, parse_uint(.., UINT32_MAX, ..)
-     *       -ram <MB>    required
-     *       -time <sec>  required
-     *       -prio <1-3>  required, parse_uint(.., 3, ..)
-     *       -gpu <n>     optional, default 0 (0 IS allowed here: parse 0..max
-     *                    separately, parse_uint rejects 0)
-     *       TODO (M3): -depends-on, -group, -preemptible, -every
-     *       unknown flag / missing value / bad number -> say which one, CMD_LOCAL.
-     *     Track "seen" for each required flag; any missing -> name it, CMD_LOCAL.
-     *     Don't check whether any worker can fit the job — that's the
-     *     scheduler's decision (Section 4B: it stays QUEUED).
-     *
-     *  4. Build the payload in NETWORK byte order:
-     *       msg_submit_t m; memset(&m, 0, sizeof m);
-     *       snprintf(m.binary, sizeof m.binary, "%s", path);
-     *       m.cores = htonl(cores); m.ram_mb = htonl(ram); m.time_sec = htonl(time);
-     *       m.prio  = htonl(prio);  m.gpus   = htonl(gpus);
-     *
-     *  5. net_send_msg(fd, MSG_SUBMIT, &m, sizeof m) < 0 -> CMD_CONN_ERR.
-     *  6. return CMD_SENT.   (Reply: MSG_SUBMIT_RESP, printed by commands_print_reply.)
-     */
-    (void)fd; (void)argc; (void)argv;
-    return CMD_LOCAL;
+    if (argc < 2) {
+        printf("%s\n", USAGE_SUBMIT);
+        return CMD_LOCAL;
+    }
+
+    /* --- Binary --- */
+    /* "submit -cores 2 ..." means the binary was forgotten. */
+    if (argv[1][0] == '-') {
+        printf("Missing binary.\n%s\n", USAGE_SUBMIT);
+        return CMD_LOCAL;
+    }
+
+    char path[PATH_MAX_LEN];                     /* what goes into msg_submit_t.binary */
+    if (strchr(argv[1], '/')) {
+        /* A path: the SCHEDULER reads the file from a different working
+         * directory, so send an absolute path. realpath(.., NULL) mallocs a
+         * buffer of the right size: no PATH_MAX needed, no overflow possible. */
+        char *resolved = realpath(argv[1], NULL);
+        if (!resolved) {
+            printf("Cannot use %s: %s\n", argv[1], strerror(errno));   /* ENOENT, EACCES, ... */
+            return CMD_LOCAL;
+        }
+
+        /* Must be a regular file: a directory passes realpath and access too. */
+        struct stat st;
+        int ok = 0;
+        if (stat(resolved, &st) != 0 || !S_ISREG(st.st_mode))
+            printf("Not a regular file: %s\n", resolved);
+        else if (access(resolved, R_OK) != 0)
+            printf("Cannot read %s: %s\n", resolved, strerror(errno));
+        else if (strlen(resolved) >= PATH_MAX_LEN)       /* must fit with its '\0' */
+            printf("Binary path too long (max %d chars): %s\n", PATH_MAX_LEN - 1, resolved);
+        else {
+            memcpy(path, resolved, strlen(resolved) + 1);
+            ok = 1;
+        }
+
+        free(resolved);                          /* freed on every path */
+        if (!ok)
+            return CMD_LOCAL;
+    } else {
+        /* Bare command (e.g. "ls"): the worker runs it from PATH, nothing is
+         * transferred. Check the length BEFORE copying so it's never cut off. */
+        if (strlen(argv[1]) >= PATH_MAX_LEN) {
+            printf("Command name too long (max %d chars)\n", PATH_MAX_LEN - 1);
+            return CMD_LOCAL;
+        }
+        memcpy(path, argv[1], strlen(argv[1]) + 1);
+    }
+
+    /* --- Flags --- */
+    uint32_t cores = 0, ram = 0, time_sec = 0, prio = 0, gpus = 0;
+    int seen_cores = 0, seen_ram = 0, seen_time = 0, seen_prio = 0, seen_gpu = 0;
+
+    for (int i = 2; i < argc; i++) {
+        const char *flag = argv[i];
+
+        if (i + 1 >= argc) {
+            printf("Missing value for %s\n", flag);
+            return CMD_LOCAL;
+        }
+        const char *val = argv[++i];
+        int bad = 0, dup = 0;
+
+        if (strcmp(flag, "-cores") == 0) {
+            dup = seen_cores++;
+            bad = parse_uint(val, UINT32_MAX, &cores) < 0;
+        } else if (strcmp(flag, "-ram") == 0) {
+            dup = seen_ram++;
+            bad = parse_uint(val, UINT32_MAX, &ram) < 0;
+        } else if (strcmp(flag, "-time") == 0) {
+            dup = seen_time++;
+            bad = parse_uint(val, UINT32_MAX, &time_sec) < 0;
+        } else if (strcmp(flag, "-prio") == 0) {
+            dup = seen_prio++;
+            bad = parse_uint(val, JOB_PRIO_MAX, &prio) < 0;
+        } else if (strcmp(flag, "-gpu") == 0) {
+            dup = seen_gpu++;
+            bad = parse_uint0(val, UINT32_MAX, &gpus) < 0;   /* 0 GPUs is allowed */
+        }
+        /* TODO (M3): -depends-on, -group, -preemptible, -every */
+        else {
+            printf("Unknown option: %s\n%s\n", flag, USAGE_SUBMIT);
+            return CMD_LOCAL;
+        }
+
+        if (dup) {
+            printf("Option %s given twice\n", flag);
+            return CMD_LOCAL;
+        }
+        if (bad) {
+            printf("Invalid value for %s: %s\n", flag, val);
+            return CMD_LOCAL;
+        }
+    }
+
+    /* Name the first missing required flag. */
+    const char *missing = !seen_cores ? "-cores" : !seen_ram  ? "-ram"
+                        : !seen_time  ? "-time"  : !seen_prio ? "-prio" : NULL;
+    if (missing) {
+        printf("Missing required option %s\n%s\n", missing, USAGE_SUBMIT);
+        return CMD_LOCAL;
+    }
+    /* Whether any worker can fit the job is the scheduler's call (Section 4B). */
+
+    /* --- Payload, network byte order --- */
+    msg_submit_t m;
+    memset(&m, 0, sizeof m);                     /* zero padding on the wire */
+    memcpy(m.binary, path, strlen(path) + 1);   /* fits (checked above); rest stays zero */
+    m.cores    = htonl(cores);
+    m.ram_mb   = htonl(ram);
+    m.time_sec = htonl(time_sec);
+    m.prio     = htonl(prio);
+    m.gpus     = htonl(gpus);
+
+    /* Reply: MSG_SUBMIT_RESP, printed by commands_print_reply. */
+    return send_req(fd, MSG_SUBMIT, &m, sizeof m);
 }
 
 static cmd_result_t cmd_status(int fd, int argc, char **argv)
 {
-    /* TODO:
-     *  1. parse_job_id(argc, argv, "Usage: status <job_id>", &id) < 0 -> CMD_LOCAL.
-     *     (extra args after the id -> usage too)
-     *  2. msg_job_ref_t r = { htonl(id) };
-     *  3. send MSG_STATUS_REQ -> CMD_SENT / CMD_CONN_ERR.
-     *     (Reply: MSG_TEXT_RESP "[Job 1] Status: QUEUED ..." or MSG_ERROR NO_SUCH_JOB.)
-     */
-    (void)fd; (void)argc; (void)argv;
-    return CMD_LOCAL;
+    uint32_t id;
+    if (parse_job_id(argc, argv, USAGE_STATUS, &id) < 0)
+        return CMD_LOCAL;
+    if (argc != 2) {                             /* extra args after the id */
+        printf("%s\n", USAGE_STATUS);
+        return CMD_LOCAL;
+    }
+
+    msg_job_ref_t r = { htonl(id) };
+    return send_req(fd, MSG_STATUS_REQ, &r, sizeof r);
 }
 
 static cmd_result_t cmd_logs(int fd, int argc, char **argv)
 {
-    /* TODO:
-     *  1. parse_job_id(argc, argv, "Usage: logs <job_id> [-f]", &id) < 0 -> CMD_LOCAL.
-     *  2. follow = (argc == 3 && strcmp(argv[2], "-f") == 0);
-     *     argc == 3 but not "-f", or argc > 3 -> usage, CMD_LOCAL.
-     *  3. msg_logs_req_t r = { .job_id = htonl(id), .follow = follow };
-     *  4. send MSG_LOGS_REQ; error -> CMD_CONN_ERR.
-     *  5. return follow ? CMD_FOLLOW : CMD_SENT.
-     *     (Output arrives as MSG_LOG_CHUNK; follow mode + Ctrl+C detach = follow.c.)
-     */
-    (void)fd; (void)argc; (void)argv;
-    return CMD_LOCAL;
+    uint32_t id;
+    if (parse_job_id(argc, argv, USAGE_LOGS, &id) < 0)
+        return CMD_LOCAL;
+
+    int follow = (argc == 3 && strcmp(argv[2], "-f") == 0);
+    if (argc > 3 || (argc == 3 && !follow)) {
+        printf("%s\n", USAGE_LOGS);
+        return CMD_LOCAL;
+    }
+
+    msg_logs_req_t r = { .job_id = htonl(id), .follow = (uint8_t)follow };
+    cmd_result_t res = send_req(fd, MSG_LOGS_REQ, &r, sizeof r);
+
+    /* Output arrives as MSG_LOG_CHUNK; follow mode + Ctrl+C detach = follow.c. */
+    if (res == CMD_SENT && follow)
+        return CMD_FOLLOW;
+    return res;
 }
 
 static cmd_result_t cmd_cancel(int fd, int argc, char **argv)
 {
-    /* TODO: same shape as cmd_status, with MSG_CANCEL_REQ and
-     *       "Usage: cancel <job_id>". */
-    (void)fd; (void)argc; (void)argv;
-    return CMD_LOCAL;
+    uint32_t id;
+    if (parse_job_id(argc, argv, USAGE_CANCEL, &id) < 0)
+        return CMD_LOCAL;
+    if (argc != 2) {
+        printf("%s\n", USAGE_CANCEL);
+        return CMD_LOCAL;
+    }
+
+    msg_job_ref_t r = { htonl(id) };
+    return send_req(fd, MSG_CANCEL_REQ, &r, sizeof r);
 }
 
 static void print_help(void)
 {
-    /* TODO: one line per command, same text as the usages above. Optional,
-     *       but cheap and handy during the demo. */
+    printf("Commands:\n"
+           "  %s\n  %s\n  %s\n  %s\n  %s\n"
+           "  help\n  exit | quit\n",
+           USAGE_NODES, USAGE_SUBMIT, USAGE_STATUS, USAGE_LOGS, USAGE_CANCEL);
 }
 
 /* ================================================================== */
@@ -163,50 +283,78 @@ static void print_help(void)
 
 cmd_result_t commands_handle(int fd, const char *line)
 {
-    /* TODO:
-     *  1. Copy line into a local buffer (split_args modifies it in place).
-     *  2. argc = split_args(copy, argv, MAX_ARGS);
-     *       argc < 0  -> "Too many arguments", CMD_LOCAL
-     *       argc == 0 -> CMD_LOCAL (only spaces)
-     *  3. Dispatch on argv[0]:
-     *       "nodes"  -> cmd_nodes      "submit" -> cmd_submit
-     *       "status" -> cmd_status     "logs"   -> cmd_logs
-     *       "cancel" -> cmd_cancel     "help"   -> print_help(), CMD_LOCAL
-     *       "exit" / "quit" -> CMD_QUIT
-     *       TODO (M3/M4): "migrate", "crons", "cancel-cron"
-     *       anything else -> "Unknown command: <x> (type 'help')", CMD_LOCAL
-     */
-    (void)fd; (void)line;
-    (void)split_args; (void)parse_uint; (void)parse_job_id; (void)print_help;
-    (void)cmd_nodes; (void)cmd_submit; (void)cmd_status; (void)cmd_logs; (void)cmd_cancel;
-    return CMD_LOCAL;
+    /* split_args modifies its input, so work on a copy. */
+    char *copy = strdup(line);
+    if (!copy) {
+        printf("Out of memory\n");
+        return CMD_LOCAL;
+    }
+
+    char *argv[MAX_ARGS];
+    int argc = split_args(copy, argv, MAX_ARGS);
+    cmd_result_t res = CMD_LOCAL;
+
+    if (argc < 0)
+        printf("Too many arguments (max %d)\n", MAX_ARGS);
+    else if (argc == 0)
+        ;                                        /* only spaces: nothing to do */
+    else if (strcmp(argv[0], "nodes") == 0)
+        res = cmd_nodes(fd, argc, argv);
+    else if (strcmp(argv[0], "submit") == 0)
+        res = cmd_submit(fd, argc, argv);
+    else if (strcmp(argv[0], "status") == 0)
+        res = cmd_status(fd, argc, argv);
+    else if (strcmp(argv[0], "logs") == 0)
+        res = cmd_logs(fd, argc, argv);
+    else if (strcmp(argv[0], "cancel") == 0)
+        res = cmd_cancel(fd, argc, argv);
+    else if (strcmp(argv[0], "help") == 0)
+        print_help();
+    else if (strcmp(argv[0], "exit") == 0 || strcmp(argv[0], "quit") == 0)
+        res = CMD_QUIT;
+    /* TODO (M3/M4): "migrate", "crons", "cancel-cron" */
+    else
+        printf("Unknown command: %s (type 'help')\n", argv[0]);
+
+    free(copy);
+    return res;
 }
 
 int commands_print_reply(const msg_header_t *h, char *buf)
 {
-    /* TODO: switch (h->type):
-     *
-     *  MSG_SUBMIT_RESP (check h->len == sizeof(msg_submit_resp_t)):
-     *     status = (int32_t)ntohl(r->status); id = ntohl(r->job_id);
-     *     status == ERR_NONE       -> "[Client] Job submitted.\n"
-     *                                 "[Client] Job ID assigned: %u\n"   (PDF wording)
-     *     status == ERR_QUEUE_FULL -> "[Client] Job rejected: queue is full."
-     *                                 (Section 4A: "the client tells the user the queue is full")
-     *     else                     -> "[Client] Job rejected (error %d)."
-     *     return 1;
-     *
-     *  MSG_TEXT_RESP:   buf[h->len] = '\0'; print it, adding '\n' only if missing.
-     *                   return 1;   (nodes table, status lines, cancel result, ...)
-     *
-     *  MSG_ERROR (check size): force e->msg[REASON_MAX_LEN-1] = '\0';
-     *                   print "Error: <msg>"; return 1;
-     *
-     *  default: return 0;   (MSG_EVENT -> events.c, MSG_LOG_CHUNK -> follow.c)
-     *
-     *  Moving the MSG_TEXT_RESP / MSG_ERROR printing here means main.c's
-     *  handle_server_msg() just becomes:
-     *      if (!commands_print_reply(h, buf) && !events_handle(h, buf)) { ignore }
-     */
-    (void)h; (void)buf;
-    return 0;
+    if (h->type == MSG_SUBMIT_RESP) {
+        if (h->len != sizeof(msg_submit_resp_t))
+            return 1;                            /* malformed: ignore */
+
+        const msg_submit_resp_t *r = (const msg_submit_resp_t *)buf;
+        int32_t  status = (int32_t)ntohl((uint32_t)r->status);
+        uint32_t id     = ntohl(r->job_id);
+
+        if (status == ERR_NONE)
+            printf("[Client] Job submitted.\n[Client] Job ID assigned: %u\n", (unsigned)id);
+        else if (status == ERR_QUEUE_FULL)
+            printf("[Client] Job rejected: queue is full.\n");
+        else
+            printf("[Client] Job rejected (error %d).\n", (int)status);
+        return 1;
+    }
+
+    if (h->type == MSG_TEXT_RESP) {
+        /* Preformatted text (nodes table, status lines, cancel result, ...). */
+        buf[h->len] = '\0';
+        printf("%s%s", buf, (h->len > 0 && buf[h->len - 1] == '\n') ? "" : "\n");
+        return 1;
+    }
+
+    if (h->type == MSG_ERROR) {
+        if (h->len != sizeof(msg_error_t))
+            return 1;                            /* malformed: ignore */
+
+        msg_error_t *e = (msg_error_t *)buf;
+        e->msg[REASON_MAX_LEN - 1] = '\0';       /* network data: force termination */
+        printf("Error: %s\n", e->msg);
+        return 1;
+    }
+
+    return 0;   /* MSG_EVENT -> events.c, MSG_LOG_CHUNK -> follow.c */
 }
