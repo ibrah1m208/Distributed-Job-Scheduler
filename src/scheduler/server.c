@@ -4,8 +4,8 @@
 #include "scheduler/server.h"
 #include "common/log.h"
 #include "common/net.h"
+#include "scheduler/client_handler.h"
 #include "scheduler/worker_handler.h"
-/* TODO: #include "scheduler/client_handler.h" once it exists. */
 
 #include <errno.h>
 #include <pthread.h>
@@ -21,7 +21,11 @@
 #include <stdint.h>
 
 #define SERVER_BACKLOG 64
-#define HELLO_TIMEOUT_SEC  5    /* max wait for the first message on a new connection */
+/* Max wait for the first message on a new connection. Generous because the
+ * client connects FIRST and only then shows "Username:" (PDF order), so a
+ * person is typing while we wait. Still bounded, so a silent peer can't hold
+ * a thread + fd forever. */
+#define HELLO_TIMEOUT_SEC  300
 
 sched_config_t g_sched_cfg;
 
@@ -69,55 +73,45 @@ static void *handshake_thread(void *arg)
     int r = net_recv_msg(fd, &h, &p, sizeof p);
 
     if (r == 0) {
-        log_line("SCHEDULER", "TEMP: %s closed before hello", ip);
+        log_line("SCHEDULER", "%s closed before hello", ip);
     }
     else if (r < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK)
-            log_line("SCHEDULER", "TEMP: %s sent no hello within %d s, dropping",
+            log_line("SCHEDULER", "%s sent no hello within %d s, dropping",
                      ip, HELLO_TIMEOUT_SEC);
         else
-            log_line("SCHEDULER", "TEMP: %s sent a bad message, dropping", ip);
+            log_line("SCHEDULER", "%s sent a bad message, dropping", ip);
     }
     else if (h.type == MSG_HELLO_CLIENT) {
         /* max_len only caught oversize; the hello must be exactly this size. */
         if (h.len != sizeof p.login) {
-            log_line("SCHEDULER", "TEMP: %s sent client hello with wrong size %u, dropping",
+            log_line("SCHEDULER", "%s sent client hello with wrong size %u, dropping",
                      ip, (unsigned)h.len);
         } else {
             set_recv_timeout(fd, 0);   /* hello done: later reads may block */
 
             /* Network data: force NUL-termination before using it as a string. */
             p.login.username[USERNAME_MAX_LEN] = '\0';
-            log_line("SCHEDULER", "TEMP: client hello from %s (user '%s')",
-                     ip, p.login.username);
 
-            /* TEMP until client_handler_run(fd, &p.login) exists. */
-            if (net_send_msg(fd, MSG_LOGIN_ACK, NULL, 0) == 0) {
-                /* Copy the name: p must not be reused for later messages. */
-                char user[USERNAME_MAX_LEN + 1];
-                snprintf(user, sizeof user, "%s", p.login.username);
-
-                /* p is only 32 bytes (msg_submit_t is 276): use a bigger buffer. */
-                msg_header_t h2;
-                char buf[1024];
-                while (net_recv_msg(fd, &h2, buf, sizeof buf) == 1) {
-                    log_line("SCHEDULER", "TEMP: user '%s' sent msg type %u (%u bytes)",
-                             user, (unsigned)h2.type, (unsigned)h2.len);
-
-                    /* Echo a text reply so the client's output/redraw can be tested. */
-                    char reply[64];
-                    snprintf(reply, sizeof reply, "TEMP: got your message type %u",
-                             (unsigned)h2.type);
-                    net_send_msg(fd, MSG_TEXT_RESP, reply, (uint32_t)strlen(reply));
-                }
-                log_line("SCHEDULER", "TEMP: client '%s' disconnected", user);
+            if (!proto_username_valid(p.login.username)) {
+                /* The real client already checks this; anything else is refused. */
+                log_line("SCHEDULER", "Rejected client from %s: invalid username", ip);
+                msg_error_t e;
+                memset(&e, 0, sizeof e);
+                e.code = (int32_t)htonl((uint32_t)ERR_BAD_REQUEST);
+                snprintf(e.msg, sizeof e.msg,
+                         "Invalid username (1-%d chars: letters, digits, _ - .)", USERNAME_MAX_LEN);
+                net_send_msg(fd, MSG_ERROR, &e, sizeof e);
+            } else {
+                /* This thread now IS the client's connection thread. */
+                client_handler_run(fd, ip, p.login.username);
+                return NULL;           /* handler owns fd and closed it */
             }
-            /* falls through to close(fd) below */
         }
     }
     else if (h.type == MSG_HELLO_WORKER) {
         if (h.len != sizeof p.reg) {
-            log_line("SCHEDULER", "TEMP: %s sent worker hello with wrong size %u, dropping",
+            log_line("SCHEDULER", "%s sent worker hello with wrong size %u, dropping",
                      ip, (unsigned)h.len);
         } else {
             set_recv_timeout(fd, 0);   /* hello done: later reads may block */
@@ -133,7 +127,7 @@ static void *handshake_thread(void *arg)
         }
     }
     else {
-        log_line("SCHEDULER", "TEMP: %s sent unexpected first message type %u, dropping",
+        log_line("SCHEDULER", "%s sent unexpected first message type %u, dropping",
                  ip, (unsigned)h.type);
     }
 
