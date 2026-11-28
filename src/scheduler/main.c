@@ -16,6 +16,7 @@
 #include "scheduler/sched_hooks.h"
 #include "scheduler/sched_policy.h"
 #include "scheduler/server.h"
+#include "scheduler/worker_handler.h"
 #include "scheduler/worker_table.h"
 /* TODO (later): #include "scheduler/heartbeat.h", ... */
 
@@ -127,11 +128,13 @@ int main(int argc, char **argv)
      * whole program, so it stays valid even if sched_policy keeps the pointer
      * instead of copying. Members not named here are NULL, which Member 3 checks. */
     static sched_hooks_t hooks = {
-        .snapshot_workers  = worker_table_snapshot_views,
-        .reserve_resources = worker_table_reserve,
-        .release_resources = worker_table_release,
-        /* TODO: .dispatch, .kill_worker_job, .migrate_worker_job (worker_handler.c)
-         *       .notify_event                                   (client_handler.c) */
+        .snapshot_workers   = worker_table_snapshot_views,
+        .reserve_resources  = worker_table_reserve,
+        .release_resources  = worker_table_release,
+        .dispatch           = worker_handler_dispatch,
+        .kill_worker_job    = worker_handler_kill_job,
+        .migrate_worker_job = worker_handler_migrate_job,
+        /* TODO: .notify_event (client_handler.c) */
     };
 
     /* Also inits job_table, job_queue, cron, cache_map, checkpoint_store. */
