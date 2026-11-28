@@ -13,6 +13,7 @@
 #include "common/discovery.h"
 #include "common/log.h"
 #include "common/proto.h"
+#include "scheduler/client_handler.h"
 #include "scheduler/heartbeat.h"
 #include "scheduler/sched_hooks.h"
 #include "scheduler/sched_policy.h"
@@ -121,7 +122,7 @@ int main(int argc, char **argv)
              (unsigned)cfg.tcp_port, cfg.algo == ALGO_FIFO ? "FIFO" : "PRIORITY");
 
     /* Shared tables, before any thread that could use them starts. */
-    if (worker_table_init() < 0)
+    if (worker_table_init() < 0 || client_handler_init() < 0)
         return EXIT_FAILURE;
 
     /* Hooks Member 3's core calls into (sched_hooks.h). static: it lives for the
@@ -134,7 +135,7 @@ int main(int argc, char **argv)
         .dispatch           = worker_handler_dispatch,
         .kill_worker_job    = worker_handler_kill_job,
         .migrate_worker_job = worker_handler_migrate_job,
-        /* TODO: .notify_event (client_handler.c) */
+        .notify_event       = client_handler_notify_event,
     };
 
     /* Also inits job_table, job_queue, cron, cache_map, checkpoint_store. */
