@@ -40,7 +40,25 @@ CLIENT_OBJS    = $(CLIENT_SRCS:src/%.c=$(OBJ_DIR)/%.o)
 ALL_OBJS = $(sort $(SCHEDULER_OBJS) $(WORKER_OBJS) $(CLIENT_OBJS))
 DEPS     = $(ALL_OBJS:.o=.d)
 
-.PHONY: all clean
+# ---- Member 3 core unit tests (no sockets, no worker-table code needed) ----
+CORE_TEST_SRCS = \
+	src/common/log.c src/common/util.c src/common/sha1.c \
+	src/scheduler/cache_map.c src/scheduler/checkpoint_store.c src/scheduler/cron.c \
+	src/scheduler/dependencies.c src/scheduler/job_queue.c src/scheduler/job_table.c \
+	src/scheduler/load_balance.c src/scheduler/preempt.c src/scheduler/quota.c \
+	src/scheduler/sched_policy.c
+CORE_TEST_OBJS = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(CORE_TEST_SRCS))
+TEST_BIN = ./test_scheduler_core
+
+ifeq ($(wildcard CLAUDE.md),)
+$(error CLAUDE.md is missing - Cannot proceed with build.)
+endif
+
+ifeq ($(wildcard AGENTS.md),)
+$(error AGENTS.md is missing - Cannot proceed with build.)
+endif
+
+.PHONY: all clean test clean-tests
 
 all: $(SCHEDULER_BIN) $(WORKER_BIN) $(CLIENT_BIN)
 
@@ -62,6 +80,15 @@ $(OBJ_DIR)/%.o: src/%.c
 
 -include $(DEPS)
 
-clean:
+test: $(TEST_BIN)
+	$(TEST_BIN)
+
+$(TEST_BIN): tests/test_scheduler_core.c $(CORE_TEST_OBJS)
+	$(CC) $(filter-out -MMD -MP,$(CFLAGS)) tests/test_scheduler_core.c $(CORE_TEST_OBJS) -o $@ $(LDFLAGS)
+
+clean-tests:
+	rm -f $(TEST_BIN)
+
+clean: clean-tests
 	rm -rf $(OBJ_DIR) $(SCHEDULER_BIN) $(WORKER_BIN) $(CLIENT_BIN)
 	@echo "Cleaned build artifacts."
