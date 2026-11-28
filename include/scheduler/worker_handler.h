@@ -60,13 +60,14 @@ void worker_handler_drop_connection(uint32_t worker_id);
 /* ---- hooks for Member 3 (exact sched_hooks_t signatures) ---- */
 
 /* Send, in this order and without anyone else's frames in between:
- *   MSG_CHECKPOINT_RESTORE (if cp_len > 0)
+ *   MSG_CHECKPOINT_RESTORE (if cp_len > 0; carries cp_seq, the checkpoint number)
  *   MSG_JOB_ASSIGN
  *   then: binary chunks (send_full_binary), or MSG_JOB_BINARY_CACHED,
  *         or nothing for a PATH command.
  * Returns 0 / -1. */
 int worker_handler_dispatch(uint32_t worker_id, const job_t *job,
-                            const void *cp_data, size_t cp_len, bool send_full_binary);
+                            const void *cp_data, size_t cp_len, uint32_t cp_seq,
+                            bool send_full_binary);
 
 /* MSG_JOB_KILL or MSG_JOB_PREEMPT (see the .c for how they're told apart). 0 / -1. */
 int worker_handler_kill_job(uint32_t worker_id, uint32_t job_id, const char *reason);
