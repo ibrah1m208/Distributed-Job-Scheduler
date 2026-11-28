@@ -10,7 +10,10 @@
 #ifndef COMMON_PROTO_H
 #define COMMON_PROTO_H
 
+#include <ctype.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 /* ------------------------------------------------------------------ */
 /* Global constants                                                    */
@@ -36,6 +39,24 @@
 #define PROTO_SHA1_HEX           41            /* binary cache key: 40 hex chars + NUL */
 #define PROTO_OUT_CHUNK          4096          /* worker output chunk size */
 #define PROTO_MAX_CKPT           (64 * 1024)   /* checkpoints are "a few KB" */
+
+/* PDF Section 3: a username is 1..USERNAME_MAX_LEN chars of letters, digits,
+ * '_', '-' and '.'. The ONE copy of this rule: the client checks it before
+ * sending, the scheduler checks it again on MSG_HELLO_CLIENT. */
+static inline int proto_username_valid(const char *name)
+{
+    if (!name)
+        return 0;
+    size_t n = strlen(name);
+    if (n < 1 || n > USERNAME_MAX_LEN)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name[i];   /* isalnum(negative char) is UB */
+        if (!isalnum(c) && c != '_' && c != '-' && c != '.')
+            return 0;
+    }
+    return 1;
+}
 
 /* ------------------------------------------------------------------ */
 /* Scheduling algorithm (CLI arg of ./scheduler)                       */
