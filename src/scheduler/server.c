@@ -4,12 +4,13 @@
 #include "scheduler/server.h"
 #include "common/log.h"
 #include "common/net.h"
-/* TODO: #include "scheduler/client_handler.h"
- *       #include "scheduler/worker_handler.h"  once those exist. */
+#include "scheduler/worker_handler.h"
+/* TODO: #include "scheduler/client_handler.h" once it exists. */
 
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -18,10 +19,9 @@
 #include <arpa/inet.h>
 #include <sys/time.h>
 #include <stdint.h>
-#include <stdio.h>
 
 #define SERVER_BACKLOG 64
-#define HELLO_TIMEOUT_SEC  300    /* max wait for the first message on a new connection */
+#define HELLO_TIMEOUT_SEC  5    /* max wait for the first message on a new connection */
 
 sched_config_t g_sched_cfg;
 
@@ -126,9 +126,10 @@ static void *handshake_thread(void *arg)
             p.reg.cores  = ntohl(p.reg.cores);
             p.reg.ram_mb = ntohl(p.reg.ram_mb);
             p.reg.gpus   = ntohl(p.reg.gpus);
-            log_line("SCHEDULER", "TEMP: worker hello from %s (%u cores, %u MB, %u GPUs)",
-                     ip, (unsigned)p.reg.cores, (unsigned)p.reg.ram_mb, (unsigned)p.reg.gpus);
-            /* TODO: worker_handler_run(fd, &p.reg); return NULL;     // handler owns fd */
+
+            /* This thread now IS the worker's connection thread. */
+            worker_handler_run(fd, ip, &p.reg);
+            return NULL;               /* handler owns fd and closed it */
         }
     }
     else {
