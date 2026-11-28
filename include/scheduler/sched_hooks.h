@@ -38,11 +38,15 @@ typedef struct {
     int  (*reserve_resources)(uint32_t worker_id, uint32_t cores, uint32_t ram_mb, uint32_t gpus);
     void (*release_resources)(uint32_t worker_id, uint32_t cores, uint32_t ram_mb, uint32_t gpus);
 
-    /* Send to the worker, in this order: checkpoint (if cp_len > 0, MSG_CHECKPOINT_RESTORE),
-     * then MSG_JOB_ASSIGN, then either the binary chunks (send_full_binary) or
-     * MSG_JOB_BINARY_CACHED / nothing for PATH commands. Returns 0 / -1. */
+    /* Send to the worker, in this order: checkpoint (if cp_len > 0, MSG_CHECKPOINT_RESTORE
+     * with cp_seq, the checkpoint number from checkpoint_store_get_copy()), then
+     * MSG_JOB_ASSIGN, then either the binary chunks (send_full_binary) or
+     * MSG_JOB_BINARY_CACHED / nothing for PATH commands. Returns 0 / -1.
+     * cp_seq is passed in (not looked up by the hook) so the hook never takes the
+     * checkpoint store's lock while job_table_lock is held. */
     int  (*dispatch)(uint32_t worker_id, const job_t *job,
-                     const void *cp_data, size_t cp_len, bool send_full_binary);
+                     const void *cp_data, size_t cp_len, uint32_t cp_seq,
+                     bool send_full_binary);
 
     int  (*kill_worker_job)(uint32_t worker_id, uint32_t job_id, const char *reason); /* MSG_JOB_KILL / MSG_JOB_PREEMPT */
     int  (*migrate_worker_job)(uint32_t worker_id, uint32_t job_id);                  /* MSG_JOB_MIGRATE */
