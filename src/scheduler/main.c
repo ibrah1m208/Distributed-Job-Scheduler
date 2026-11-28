@@ -13,12 +13,12 @@
 #include "common/discovery.h"
 #include "common/log.h"
 #include "common/proto.h"
+#include "scheduler/heartbeat.h"
 #include "scheduler/sched_hooks.h"
 #include "scheduler/sched_policy.h"
 #include "scheduler/server.h"
 #include "scheduler/worker_handler.h"
 #include "scheduler/worker_table.h"
-/* TODO (later): #include "scheduler/heartbeat.h", ... */
 
 #include <errno.h>
 #include <pthread.h>
@@ -159,13 +159,21 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    /* TODO (later): heartbeat_monitor_start();   // 1 s ticker: SUSPECTED / DEAD */
+    /* Worker failure detection: SUSPECTED / DEAD every HEARTBEAT_CHECK_MS. */
+    if (heartbeat_monitor_start() < 0) {
+        sched_policy_stop();
+        discovery_responder_stop();
+        return EXIT_FAILURE;
+    }
 
     /* All threads started: let main receive SIGINT/SIGTERM from here on. */
     pthread_sigmask(SIG_UNBLOCK, &stop_sigs, NULL);
 
     int rc = server_run();              /* blocks until SIGINT/SIGTERM */
 
+    /* BEFORE sched_policy_stop(): a DEAD found during shutdown still calls
+     * into Member 3's job_table. */
+    heartbeat_monitor_stop();
     sched_policy_stop();                /* join the ticker, shut subsystems down */
     discovery_responder_stop();
     log_line(NULL, "Shutting down.");
