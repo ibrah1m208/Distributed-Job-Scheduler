@@ -13,8 +13,11 @@
 #include "common/discovery.h"
 #include "common/log.h"
 #include "common/proto.h"
+#include "scheduler/sched_hooks.h"
+#include "scheduler/sched_policy.h"
 #include "scheduler/server.h"
-/* TODO (later): #include "scheduler/heartbeat.h", "scheduler/job_queue.h", ... */
+#include "scheduler/worker_table.h"
+/* TODO (later): #include "scheduler/heartbeat.h", ... */
 
 #include <errno.h>
 #include <pthread.h>
@@ -116,6 +119,27 @@ int main(int argc, char **argv)
     log_line(NULL, "Started on port %u. Algorithm: %s",
              (unsigned)cfg.tcp_port, cfg.algo == ALGO_FIFO ? "FIFO" : "PRIORITY");
 
+    /* Shared tables, before any thread that could use them starts. */
+    if (worker_table_init() < 0)
+        return EXIT_FAILURE;
+
+    /* Hooks Member 3's core calls into (sched_hooks.h). static: it lives for the
+     * whole program, so it stays valid even if sched_policy keeps the pointer
+     * instead of copying. Members not named here are NULL, which Member 3 checks. */
+    static sched_hooks_t hooks = {
+        .snapshot_workers  = worker_table_snapshot_views,
+        .reserve_resources = worker_table_reserve,
+        .release_resources = worker_table_release,
+        /* TODO: .dispatch, .kill_worker_job, .migrate_worker_job (worker_handler.c)
+         *       .notify_event                                   (client_handler.c) */
+    };
+
+    /* Also inits job_table, job_queue, cron, cache_map, checkpoint_store. */
+    if (sched_policy_init(cfg.algo, &hooks) < 0) {
+        log_line(NULL, "ERROR: scheduler core failed to initialise.");
+        return EXIT_FAILURE;
+    }
+
     /* Non-fatal: clients can still connect via an explicit IP/port. */
     if (discovery_responder_start(cfg.discovery_port, cfg.tcp_port) < 0) {
         log_line(NULL, "WARNING: discovery responder failed on UDP port %u",
@@ -125,18 +149,21 @@ int main(int argc, char **argv)
                  (unsigned)cfg.discovery_port);
     }
 
-    /* TODO (Member 3 + Member 2, later):
-     *   worker_table_init();
-     *   job_table_init(); job_queue_init(JOB_QUEUE_CAPACITY);
-     *   heartbeat_monitor_start();      // 1 s ticker: SUSPECTED / DEAD
-     *   scheduler_loop_start();         // Member 3: runs a pass at least once per second
-     */
+    /* Member 3's scheduling ticker (1 s, or sooner on sched_policy_kick). */
+    if (sched_policy_start() < 0) {
+        log_line(NULL, "ERROR: cannot start the scheduling thread.");
+        discovery_responder_stop();
+        return EXIT_FAILURE;
+    }
+
+    /* TODO (later): heartbeat_monitor_start();   // 1 s ticker: SUSPECTED / DEAD */
 
     /* All threads started: let main receive SIGINT/SIGTERM from here on. */
     pthread_sigmask(SIG_UNBLOCK, &stop_sigs, NULL);
 
     int rc = server_run();              /* blocks until SIGINT/SIGTERM */
 
+    sched_policy_stop();                /* join the ticker, shut subsystems down */
     discovery_responder_stop();
     log_line(NULL, "Shutting down.");
     return rc == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
