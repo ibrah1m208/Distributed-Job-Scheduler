@@ -5,26 +5,14 @@
 #include "common/net.h"
 
 #include <arpa/inet.h>
-#include <ctype.h>
 #include <stdio.h>
-#include <string.h>
 #include <stdlib.h>
+#include <string.h>
 
 int login_username_valid(const char *name)
 {
-    if (!name) return 0;
-
-    size_t n = strlen(name);
-    if (n < 1 || n > USERNAME_MAX_LEN)
-        return 0;
-
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)name[i];   /* cast: isalnum(negative char) is UB */
-        if (!isalnum(c) && c != '_' && c != '-' && c != '.')
-            return 0;
-    }
-    return 1;
-
+    /* The rule lives in proto.h, shared with the scheduler's check. */
+    return proto_username_valid(name);
 }
 
 int login_prompt_username(char *out, size_t out_len)
@@ -81,7 +69,7 @@ int login_send_hello(int fd, const char *username)
     if (h.type == MSG_ERROR && h.len == sizeof buf.err) {
         /* Network data: force NUL-termination before printing. */
         buf.err.msg[REASON_MAX_LEN - 1] = '\0';
-        fprintf(stderr, "[Client] Login failed: %s (code %d)\n",
+        fprintf(stderr, "Login failed: %s (code %d)\n",
                 buf.err.msg, (int)ntohl((uint32_t)buf.err.code));
         return -1;
     }
