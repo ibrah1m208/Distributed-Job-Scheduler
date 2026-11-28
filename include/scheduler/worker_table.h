@@ -92,11 +92,15 @@ int worker_table_disconnect(uint32_t id);
 
 /* A heartbeat arrived: last_heartbeat = now, missed = 0, store cpu load.
  * SUSPECTED -> ALIVE. A DEAD worker stays DEAD (it already lost its jobs).
- * Returns the previous state, or -1 if unknown id. */
+ * Returns the previous state, or -1 if unknown id.
+ * WORKER_DEAD returned => the caller must drop the connection
+ * (worker_table_disconnect + close), so the worker re-registers with a new id. */
 int worker_table_on_heartbeat(uint32_t id, uint32_t cpu_load_pct, uint32_t running_jobs);
 
-/* Called every ~1 s by heartbeat.c. For every non-DEAD worker, recompute
- * missed = floor((now - last_heartbeat) / HEARTBEAT_INTERVAL_SEC) and apply
+/* Called every ~0.5 s by heartbeat.c. For every non-DEAD worker, recompute
+ * missed = floor((now - last_heartbeat - grace) / HEARTBEAT_INTERVAL_SEC), with
+ * grace = half an interval so normal delivery jitter never counts as a miss
+ * (SUSPECTED after ~2.5 s of silence, DEAD after ~7.5 s), and apply
  *   missed >= HEARTBEAT_DEAD_MISSES    -> DEAD
  *   missed >= HEARTBEAT_SUSPECT_MISSES -> SUSPECTED
  * Writes each change into out[0..max-1] and returns how many.
