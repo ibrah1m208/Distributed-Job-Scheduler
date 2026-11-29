@@ -10,6 +10,8 @@
 #include <unistd.h>
 
 #include "common/proto.h"
+#include "scheduler/cache_map.h"
+#include "scheduler/cron.h"
 #include "scheduler/dependencies.h"
 #include "scheduler/job_queue.h"
 #include "scheduler/job_table.h"
@@ -925,6 +927,107 @@ static void test_step9_preempt(void)
     job_table_shutdown();
 }
 
+/* ------------------------------------------------------------ Step 10: cron */
+static void test_step10_cron(void)
+{
+    printf("test_step10_cron\n");
+
+    sched_hooks_t h;
+    memset(&h, 0, sizeof h);
+    h.notify_event = mock_notify;
+    CHECK(sched_policy_init(ALGO_FIFO, &h) == 0);
+
+    char err[REASON_MAX_LEN];
+    uint32_t tid = 0;
+    job_state_t st;
+
+    /* 1. Reject -every combined with -depends-on */
+    job_spec_t bad = make_spec3("ls", 1, 2);
+    bad.cron_every_sec = 5;
+    bad.depends_count  = 1;
+    bad.depends_on_ids[0] = 1;
+    CHECK(job_table_submit(&bad, "lordz", &tid, &st, err, sizeof err) == ERR_BAD_REQUEST);
+
+    /* 2. Valid cron template injects run #1 immediately */
+    job_spec_t sp = make_spec3("ls", 1, 2);
+    sp.cron_every_sec = 1;
+    CHECK(job_table_submit(&sp, "lordz", &tid, &st, err, sizeof err) == ERR_NONE);
+    CHECK(tid == 1 && job_queue_count() == 1);
+
+    char list_buf[512];
+    CHECK(cron_list_templates(list_buf, sizeof list_buf) > 0);
+    CHECK(strstr(list_buf, "lordz") != NULL && strstr(list_buf, "ls") != NULL);
+
+    /* 3. Wait ~1.1s -> cron_tick() injects run #2 */
+    usleep(1100000);
+    cron_tick();
+    CHECK(job_queue_count() == 2);
+
+    /* 4. cancel-cron stops future runs; unknown / already-cancelled returns error */
+    CHECK(cron_cancel_template(tid, "kaush", err, sizeof err) == ERR_NOT_OWNER);
+    CHECK(cron_cancel_template(tid, "lordz", err, sizeof err) == ERR_NONE);
+    CHECK(cron_cancel_template(tid, "lordz", err, sizeof err) == ERR_BAD_REQUEST);
+    CHECK(cron_cancel_template(999, "lordz", err, sizeof err) == ERR_BAD_REQUEST);
+
+    usleep(1100000);
+    cron_tick();
+    CHECK(job_queue_count() == 2); /* no new run injected after cancel */
+
+    cron_shutdown();
+    job_queue_shutdown();
+    job_table_shutdown();
+}
+
+/* ------------------------------------------------------------ Step 11: cache_map & 4-tier tiebreaker */
+static void test_step11_cache_and_tiebreaker(void)
+{
+    printf("test_step11_cache_and_tiebreaker\n");
+
+    CHECK(cache_map_init() == 0);
+    const char *h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    cache_map_add(1001, h1);
+    CHECK(cache_map_has(1001, h1));
+    CHECK(!cache_map_has(1002, h1));
+    cache_map_remove(1001, h1);
+    CHECK(!cache_map_has(1001, h1));
+
+    char list[2][SHA1_HEX_LEN];
+    snprintf(list[0], SHA1_HEX_LEN, "%s", h1);
+    snprintf(list[1], SHA1_HEX_LEN, "%s", h2);
+    cache_map_set_all(1002, list, 2);
+    CHECK(cache_map_has(1002, h1) && cache_map_has(1002, h2));
+
+    /* Idle-uncached (1001) beats busy-cached (1002) */
+    job_t j;
+    memset(&j, 0, sizeof j);
+    j.is_path_cmd = false;
+    snprintf(j.binary_sha1, sizeof j.binary_sha1, "%s", h1);
+
+    worker_view_t cands[2];
+    cands[0] = make_worker(1002, WORKER_ALIVE, 4, 1024, 0);
+    cands[0].running_jobs = 1; cands[0].cpu_load_pct = 5;  /* busy, cached, lower CPU */
+    cands[1] = make_worker(1001, WORKER_ALIVE, 4, 1024, 0);
+    cands[1].running_jobs = 0; cands[1].cpu_load_pct = 50; /* idle, uncached, higher CPU */
+
+    uint32_t runner_up = 0;
+    char reason[128];
+    int best = lb_choose_worker(cands, 2, &j, &runner_up, reason, sizeof reason);
+    CHECK(best == 1 && runner_up == 1002);
+    CHECK(strcmp(reason, "idle vs busy") == 0);
+
+    /* Both idle: cached (1002) beats uncached (1001) even with higher CPU% */
+    cands[0].running_jobs = 0;
+    best = lb_choose_worker(cands, 2, &j, &runner_up, reason, sizeof reason);
+    CHECK(best == 0 && runner_up == 1001);
+    CHECK(strcmp(reason, "binary cached vs not cached, both idle") == 0);
+
+    cache_map_drop_worker(1002);
+    CHECK(!cache_map_has(1002, h1));
+    cache_map_shutdown();
+}
+
 int main(void)
 {
     test_job_table_basic();
@@ -937,6 +1040,8 @@ int main(void)
     test_step7_dependencies();
     test_step8_quota();
     test_step9_preempt();
+    test_step10_cron();
+    test_step11_cache_and_tiebreaker();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

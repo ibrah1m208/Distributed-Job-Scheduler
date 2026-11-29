@@ -24,6 +24,9 @@
 #include "common/log.h"
 #include "common/proto.h"
 #include "common/sha1.h"
+#include "scheduler/cache_map.h"
+#include "scheduler/checkpoint_store.h"
+#include "scheduler/cron.h"
 #include "scheduler/dependencies.h"
 #include "scheduler/job_queue.h"
 #include "scheduler/preempt.h"
@@ -244,9 +247,14 @@ proto_err_t job_table_submit(const job_spec_t *spec, const char *user,
         set_err(err_msg, err_len, "too many dependencies");
         return ERR_BAD_REQUEST;
     }
-    if (spec->cron_every_sec > 0 && spec->depends_count > 0) {
-        set_err(err_msg, err_len, "cannot combine -every with -depends-on");
-        return ERR_BAD_REQUEST;
+    if (spec->cron_every_sec > 0) {
+        if (spec->depends_count > 0) {
+            set_err(err_msg, err_len, "cannot combine -every with -depends-on");
+            return ERR_BAD_REQUEST;
+        }
+        if (state_out)
+            *state_out = JOB_QUEUED;
+        return cron_add_template(spec, user, job_id_out, err_msg, err_len);
     }
 
     /* Inspect binary outside the table lock: readable regular file -> hash + transfer;
@@ -525,5 +533,31 @@ void job_table_on_telemetry(uint32_t job_id, uint64_t rss_kb, uint64_t peak_rss_
 
 void job_table_on_need_binary(uint32_t job_id, uint32_t worker_id, const char *sha1)
 {
-    (void)job_id; (void)worker_id; (void)sha1;   /* TODO Step 11: cache_map_remove + re-dispatch full binary */
+    if (worker_id != JOB_NO_WORKER && sha1 && sha1[0])
+        cache_map_remove(worker_id, sha1);
+
+    const sched_hooks_t *h = sched_hooks();
+    if (!h->dispatch)
+        return;
+
+    pthread_mutex_lock(&g_table_lock);
+    job_t *j = job_table_find(job_id);
+    if (!j || j->state != JOB_RUNNING || j->assigned_worker_id != worker_id) {
+        pthread_mutex_unlock(&g_table_lock);
+        return;
+    }
+    job_t job_copy = *j;
+    pthread_mutex_unlock(&g_table_lock);
+
+    void    *cp_data = NULL;
+    size_t   cp_len  = 0;
+    uint32_t cp_seq  = 0;
+    if (checkpoint_store_get_copy(job_id, &cp_data, &cp_len, &cp_seq) != 0) {
+        cp_data = NULL;
+        cp_len  = 0;
+        cp_seq  = 0;
+    }
+
+    h->dispatch(worker_id, &job_copy, cp_data, cp_len, cp_seq, true);
+    free(cp_data);
 }

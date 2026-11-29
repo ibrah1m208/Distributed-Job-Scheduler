@@ -9,8 +9,39 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "scheduler/cache_map.h"
+
 /* Each tier returns -1 if `a` wins, +1 if `b` wins, 0 if equal.
  * Never subtract unsigned values: compare them. */
+
+static int tier_idle(const worker_view_t *a, const worker_view_t *b,
+                     char *reason, size_t len)
+{
+    bool a_idle = (a->running_jobs == 0);
+    bool b_idle = (b->running_jobs == 0);
+    if (a_idle == b_idle)
+        return 0;
+    if (reason && len)
+        snprintf(reason, len, "idle vs busy");
+    return a_idle ? -1 : 1;
+}
+
+static int tier_cached(const worker_view_t *a, const worker_view_t *b, const job_t *job,
+                       char *reason, size_t len)
+{
+    if (!job || job->is_path_cmd || job->binary_sha1[0] == '\0')
+        return 0;
+    bool a_cached = cache_map_has(a->id, job->binary_sha1);
+    bool b_cached = cache_map_has(b->id, job->binary_sha1);
+    if (a_cached == b_cached)
+        return 0;
+    if (reason && len) {
+        const char *state_ctx = (a->running_jobs == 0 && b->running_jobs == 0)
+                                ? "both idle" : "both busy";
+        snprintf(reason, len, "binary cached vs not cached, %s", state_ctx);
+    }
+    return a_cached ? -1 : 1;
+}
 
 static int tier_cpu(const worker_view_t *a, const worker_view_t *b,
                     char *reason, size_t len)
@@ -49,14 +80,14 @@ static int tier_id(const worker_view_t *a, const worker_view_t *b,
 bool lb_better_worker(const worker_view_t *a, const worker_view_t *b, const job_t *job,
                       char *reason, size_t reason_len)
 {
-    (void)job;   /* Step 11: the cache tier will read job->binary_sha1 */
     if (reason && reason_len)
         reason[0] = '\0';
 
-    /* Step 11: insert tier_idle() and tier_cached() BEFORE tier_cpu(). */
     int r;
-    if ((r = tier_cpu(a, b, reason, reason_len)) != 0) return r < 0;
-    if ((r = tier_jobs(a, b, reason, reason_len)) != 0) return r < 0;
+    if ((r = tier_idle(a, b, reason, reason_len)) != 0)      return r < 0;
+    if ((r = tier_cached(a, b, job, reason, reason_len)) != 0) return r < 0;
+    if ((r = tier_cpu(a, b, reason, reason_len)) != 0)       return r < 0;
+    if ((r = tier_jobs(a, b, reason, reason_len)) != 0)      return r < 0;
     return tier_id(a, b, reason, reason_len) < 0;
 }
 
