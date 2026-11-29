@@ -2,7 +2,8 @@
  * quota.c - Fair-share 50% rule (Section 11).  (Member 3)
  *
  * Step 8: per-user running cores, strict > 50% test (user_cores * 2 > total),
- *         and per-pass (u1, u2) log deduplication.
+ *         and cross-pass (u1, u2) log deduplication (drops pairs only once they
+ *         stop occurring, so heartbeat kicks do not spam the log).
  */
 #include "scheduler/quota.h"
 
@@ -16,6 +17,7 @@
 typedef struct {
     char u1[USERNAME_MAX_LEN + 1];
     char u2[USERNAME_MAX_LEN + 1];
+    bool seen_this_pass;
 } quota_pair_t;
 
 static quota_pair_t g_dedup[QUOTA_DEDUP_MAX];
@@ -23,7 +25,15 @@ static size_t       g_dedup_n = 0;
 
 void quota_begin_pass(void)
 {
-    g_dedup_n = 0;
+    /* Compact out pairs that did not occur in the previous pass, and reset flags. */
+    size_t keep = 0;
+    for (size_t i = 0; i < g_dedup_n; i++) {
+        if (g_dedup[i].seen_this_pass) {
+            g_dedup[i].seen_this_pass = false;
+            g_dedup[keep++] = g_dedup[i];
+        }
+    }
+    g_dedup_n = keep;
 }
 
 typedef struct {
@@ -53,12 +63,15 @@ bool quota_user_over(const char *user, uint32_t total_cluster_cores)
 static bool dedup_seen_or_add(const char *u1, const char *u2)
 {
     for (size_t i = 0; i < g_dedup_n; i++) {
-        if (strcmp(g_dedup[i].u1, u1) == 0 && strcmp(g_dedup[i].u2, u2) == 0)
+        if (strcmp(g_dedup[i].u1, u1) == 0 && strcmp(g_dedup[i].u2, u2) == 0) {
+            g_dedup[i].seen_this_pass = true;
             return true;
+        }
     }
     if (g_dedup_n < QUOTA_DEDUP_MAX) {
         snprintf(g_dedup[g_dedup_n].u1, sizeof g_dedup[g_dedup_n].u1, "%s", u1);
         snprintf(g_dedup[g_dedup_n].u2, sizeof g_dedup[g_dedup_n].u2, "%s", u2);
+        g_dedup[g_dedup_n].seen_this_pass = true;
         g_dedup_n++;
     }
     return false;
