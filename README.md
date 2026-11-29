@@ -62,7 +62,19 @@ make client
 ## Test
 
 ```shell
+# Run all C unit test suites
 make test
+
+# Or run individual test suites
+make test-core
+make test-worker-table
+make test-heartbeat
+make test-worker-handler
+make test-client-handler
+
+# Worker end-to-end test against fake_scheduler.py (~65s)
+make worker
+sudo sh tests/worker/run_worker_test.sh
 ```
 
 ---
@@ -70,5 +82,9 @@ make test
 ## Clean
 
 ```shell
+# Remove all build artifacts and test binaries
 make clean
+
+# Remove only compiled test binaries
+make clean-tests
 ```
