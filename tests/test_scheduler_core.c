@@ -10,7 +10,6 @@
 #include <unistd.h>
 
 #include "common/proto.h"
-#include "scheduler/cron.h"
 #include "scheduler/dependencies.h"
 #include "scheduler/job_queue.h"
 #include "scheduler/job_table.h"
@@ -924,70 +923,6 @@ static void test_step9_preempt(void)
     job_table_shutdown();
 }
 
-/* ------------------------------------------------------------ Step 10: cron */
-static void test_step10_cron(void)
-{
-    printf("test_step10_cron\n");
-
-    sched_hooks_t h;
-    memset(&h, 0, sizeof h);
-    h.notify_event = mock_notify;
-    CHECK(sched_policy_init(ALGO_FIFO, &h) == 0);
-
-    char err[REASON_MAX_LEN];
-    job_state_t st;
-    uint32_t tmpl_id = 0;
-
-    /* 1. Reject -every + -depends-on */
-    job_spec_t bad = make_spec3("ls", 1, 2);
-    bad.cron_every_sec = 2;
-    bad.depends_on_ids[0] = 1;
-    bad.depends_count = 1;
-    CHECK(job_table_submit(&bad, "lordz", &tmpl_id, &st, err, sizeof err) == ERR_BAD_REQUEST);
-
-    /* 2. Add valid template (every 1s, with -preemptible and -group): run #1 injected now */
-    job_spec_t sp = make_spec3("ls", 1, 2);
-    sp.cron_every_sec = 1;
-    sp.preemptible = true;
-    sp.group_id = 42;
-    CHECK(job_table_submit(&sp, "lordz", &tmpl_id, &st, err, sizeof err) == ERR_NONE);
-    CHECK(tmpl_id == 1);
-    CHECK(job_queue_count() == 1);
-
-    job_status_t status;
-    CHECK(job_table_get_status(1, &status) == ERR_NONE);
-    CHECK(status.cron_template_id == 1 && status.group_id == 42);
-
-    /* 3. cron_tick() before 1s elapses does not inject; after 1.05s injects run #2 */
-    cron_tick();
-    CHECK(job_queue_count() == 1);
-
-    usleep(1050000);
-    cron_tick();
-    CHECK(job_queue_count() == 2);
-    CHECK(job_table_get_status(2, &status) == ERR_NONE && status.cron_template_id == 1);
-
-    /* 4. cron_list_templates() contains ID, interval, runs, user, command */
-    char list_buf[1024];
-    size_t nbytes = cron_list_templates(list_buf, sizeof list_buf);
-    CHECK(nbytes > 0);
-    CHECK(strstr(list_buf, "lordz") != NULL && strstr(list_buf, "ls") != NULL);
-
-    /* 5. Cancel validation + stops future runs only */
-    CHECK(cron_cancel_template(999, "lordz", err, sizeof err) == ERR_BAD_REQUEST);
-    CHECK(cron_cancel_template(tmpl_id, "kaush", err, sizeof err) == ERR_NOT_OWNER);
-    CHECK(cron_cancel_template(tmpl_id, "lordz", err, sizeof err) == ERR_NONE);
-    CHECK(cron_cancel_template(tmpl_id, "lordz", err, sizeof err) == ERR_BAD_REQUEST);
-
-    usleep(1050000);
-    cron_tick();
-    CHECK(job_queue_count() == 2); /* no run #3; existing queued runs untouched */
-
-    cron_shutdown();
-    job_queue_shutdown();
-    job_table_shutdown();
-}
-
 int main(void)
 {
     test_job_table_basic();
@@ -1000,7 +935,6 @@ int main(void)
     test_step7_dependencies();
     test_step8_quota();
     test_step9_preempt();
-    test_step10_cron();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

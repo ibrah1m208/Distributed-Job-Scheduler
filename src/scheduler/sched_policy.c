@@ -205,6 +205,16 @@ static bool worker_fits(const worker_view_t *w, const job_t *j)
            w->free_gpus   >= j->spec.gpus;
 }
 
+typedef struct {
+    job_t   *job;
+    job_t    job_copy;
+    uint32_t worker_id;
+    void    *cp_data;
+    size_t   cp_len;
+    uint32_t cp_seq;
+    bool     send_full_binary;
+} pending_dispatch_t;
+
 void sched_policy_tick(void)
 {
     const sched_hooks_t *h = sched_hooks();
@@ -220,13 +230,16 @@ void sched_policy_tick(void)
         return;
     }
 
-    job_t         **raw     = malloc(qcap * sizeof *raw);
-    sched_entry_t  *entries = malloc(qcap * sizeof *entries);
-    job_t         **ordered = malloc(qcap * sizeof *ordered);
-    if (!raw || !entries || !ordered) {
+    job_t              **raw     = malloc(qcap * sizeof *raw);
+    sched_entry_t       *entries = malloc(qcap * sizeof *entries);
+    job_t              **ordered = malloc(qcap * sizeof *ordered);
+    pending_dispatch_t  *dispatches = malloc(qcap * sizeof *dispatches);
+    size_t               dispatch_n = 0;
+    if (!raw || !entries || !ordered || !dispatches) {
         free(raw);
         free(entries);
         free(ordered);
+        free(dispatches);
         job_table_unlock();
         return;
     }
@@ -251,6 +264,7 @@ void sched_policy_tick(void)
     if (n == 0) {
         free(entries);
         free(ordered);
+        free(dispatches);
         job_table_unlock();
         return;
     }
@@ -342,9 +356,12 @@ void sched_policy_tick(void)
                      (unsigned)j->id, (unsigned)chosen->id);
         }
 
-        /* Unlink from queue and dispatch checkpoint + binary. */
+        /* Unlink from queue, update job & local worker snapshot, and defer network
+         * dispatch() until AFTER job_table_lock() is released (Section 4A: status/nodes
+         * must never block behind a large binary transfer). */
         job_queue_remove(j->id);
         j->assigned_worker_id = chosen->id;
+        j->excluded_worker_id = JOB_NO_WORKER;
 
         bool send_full_binary = !j->is_path_cmd &&
                                 (j->binary_sha1[0] == '\0' ||
@@ -359,34 +376,54 @@ void sched_policy_tick(void)
             cp_seq  = 0;
         }
 
-        int drc = 0;
-        if (h->dispatch)
-            drc = h->dispatch(chosen->id, j, cp_data, cp_len, cp_seq, send_full_binary);
-        free(cp_data);
-
-        if (drc != 0) {
-            /* Rollback: release resources and return job to queue without burning an attempt. */
-            if (h->release_resources)
-                h->release_resources(chosen->id, j->spec.cores, j->spec.ram_mb, j->spec.gpus);
-            j->assigned_worker_id = JOB_NO_WORKER;
-            job_queue_push_force(j);
-            continue;
-        }
-
-        /* Dispatch succeeded: update local snapshot for remaining jobs in this pass. */
         chosen->free_cores  -= j->spec.cores;
         chosen->free_ram_mb -= j->spec.ram_mb;
         chosen->free_gpus   -= j->spec.gpus;
         chosen->running_jobs++;
 
-        if (!j->is_path_cmd && send_full_binary && j->binary_sha1[0] != '\0')
-            cache_map_add(chosen->id, j->binary_sha1);
-
-        j->excluded_worker_id = JOB_NO_WORKER;
         job_set_state(j, JOB_RUNNING, "dispatched");
+
+        pending_dispatch_t *pd = &dispatches[dispatch_n++];
+        pd->job              = j;
+        pd->job_copy         = *j;
+        pd->worker_id        = chosen->id;
+        pd->cp_data          = cp_data;
+        pd->cp_len           = cp_len;
+        pd->cp_seq           = cp_seq;
+        pd->send_full_binary = send_full_binary;
     }
 
     free(entries);
     free(ordered);
     job_table_unlock();
+
+    /* Perform network I/O outside job_table_lock. */
+    for (size_t i = 0; i < dispatch_n; i++) {
+        pending_dispatch_t *pd = &dispatches[i];
+        int drc = 0;
+        if (h->dispatch)
+            drc = h->dispatch(pd->worker_id, &pd->job_copy,
+                              pd->cp_data, pd->cp_len, pd->cp_seq,
+                              pd->send_full_binary);
+        free(pd->cp_data);
+
+        if (drc != 0) {
+            /* Rollback under lock if the job wasn't already cancelled/rescued mid-flight. */
+            job_table_lock();
+            job_t *j = pd->job;
+            if (j->state == JOB_RUNNING && j->assigned_worker_id == pd->worker_id) {
+                if (h->release_resources)
+                    h->release_resources(pd->worker_id, j->spec.cores, j->spec.ram_mb, j->spec.gpus);
+                j->assigned_worker_id = JOB_NO_WORKER;
+                job_set_state(j, JOB_QUEUED, "dispatch failed");
+                job_queue_push_force(j);
+            }
+            job_table_unlock();
+        } else if (!pd->job_copy.is_path_cmd && pd->send_full_binary &&
+                   pd->job_copy.binary_sha1[0] != '\0') {
+            cache_map_add(pd->worker_id, pd->job_copy.binary_sha1);
+        }
+    }
+
+    free(dispatches);
 }
