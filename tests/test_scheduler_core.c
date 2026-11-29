@@ -9,6 +9,7 @@
 #include "common/proto.h"
 #include "scheduler/job_queue.h"
 #include "scheduler/job_table.h"
+#include "scheduler/load_balance.h"
 #include "scheduler/sched_hooks.h"
 #include "scheduler/sched_policy.h"
 
@@ -450,6 +451,102 @@ static void test_step4_sched_policy(void)
     job_queue_shutdown();
 }
 
+/* ------------------------------------------------------------ Step 5: load_balance */
+static void test_step5_load_balance(void)
+{
+    printf("test_step5_load_balance\n");
+
+    char reason[128];
+    uint32_t runner_up = 99;
+    job_t dummy_job;
+    memset(&dummy_job, 0, sizeof dummy_job);
+
+    /* 1. n=0 returns -1 */
+    CHECK(lb_choose_worker(NULL, 0, &dummy_job, &runner_up, reason, sizeof reason) == -1);
+    CHECK(runner_up == 0 && reason[0] == '\0');
+
+    /* 2. n=1 returns index 0, runner_up == 0, reason empty */
+    worker_view_t one = make_worker(1001, WORKER_ALIVE, 4, 1024, 0);
+    one.cpu_load_pct = 50;
+    runner_up = 99;
+    strcpy(reason, "stale");
+    CHECK(lb_choose_worker(&one, 1, &dummy_job, &runner_up, reason, sizeof reason) == 0);
+    CHECK(runner_up == 0 && reason[0] == '\0');
+
+    /* 3. Lower CPU wins (8% vs 61%), exact reason string */
+    worker_view_t c2[2];
+    c2[0] = make_worker(1001, WORKER_ALIVE, 4, 1024, 0); c2[0].cpu_load_pct = 61;
+    c2[1] = make_worker(1002, WORKER_ALIVE, 4, 1024, 0); c2[1].cpu_load_pct = 8;
+    int idx = lb_choose_worker(c2, 2, &dummy_job, &runner_up, reason, sizeof reason);
+    CHECK(idx == 1 && runner_up == 1001);
+    CHECK(strcmp(reason, "CPU 8% vs 61%") == 0);
+
+    /* 4. CPU tie: fewer running jobs wins */
+    c2[0].cpu_load_pct = 20; c2[0].running_jobs = 3;
+    c2[1].cpu_load_pct = 20; c2[1].running_jobs = 1;
+    idx = lb_choose_worker(c2, 2, &dummy_job, &runner_up, reason, sizeof reason);
+    CHECK(idx == 1 && runner_up == 1001);
+    CHECK(strcmp(reason, "CPU 20% tie, 1 job vs 3 jobs") == 0);
+
+    /* 5. Full tie: lower id wins */
+    c2[0] = make_worker(1005, WORKER_ALIVE, 4, 1024, 0); c2[0].cpu_load_pct = 10; c2[0].running_jobs = 2;
+    c2[1] = make_worker(1002, WORKER_ALIVE, 4, 1024, 0); c2[1].cpu_load_pct = 10; c2[1].running_jobs = 2;
+    idx = lb_choose_worker(c2, 2, &dummy_job, &runner_up, reason, sizeof reason);
+    CHECK(idx == 1 && runner_up == 1005);
+    CHECK(strcmp(reason, "all equal, lower id") == 0);
+
+    /* 6. Order independence + 7. Three candidates: best not first, true runner-up */
+    worker_view_t c3[3];
+    c3[0] = make_worker(1001, WORKER_ALIVE, 4, 1024, 0); c3[0].cpu_load_pct = 75;
+    c3[1] = make_worker(1002, WORKER_ALIVE, 4, 1024, 0); c3[1].cpu_load_pct = 12;
+    c3[2] = make_worker(1003, WORKER_ALIVE, 4, 1024, 0); c3[2].cpu_load_pct = 30;
+    idx = lb_choose_worker(c3, 3, &dummy_job, &runner_up, reason, sizeof reason);
+    CHECK(idx == 1 && runner_up == 1003);
+    CHECK(strcmp(reason, "CPU 12% vs 30%") == 0);
+
+    /* Shuffled order: same winner id (1002) and runner-up (1003) */
+    worker_view_t c3_shuf[3] = { c3[2], c3[0], c3[1] };
+    idx = lb_choose_worker(c3_shuf, 3, &dummy_job, &runner_up, reason, sizeof reason);
+    CHECK(c3_shuf[idx].id == 1002 && runner_up == 1003);
+
+    /* 8. Antisymmetry */
+    CHECK(!lb_better_worker(&c3[0], &c3[0], &dummy_job, NULL, 0));
+    CHECK(lb_better_worker(&c3[1], &c3[0], &dummy_job, NULL, 0));
+    CHECK(!lb_better_worker(&c3[0], &c3[1], &dummy_job, NULL, 0));
+
+    /* 9. Robustness: reason == NULL and reason_len == 1 */
+    char tiny[1] = { 'x' };
+    CHECK(lb_choose_worker(c3, 3, &dummy_job, NULL, NULL, 0) == 1);
+    CHECK(lb_choose_worker(c3, 3, &dummy_job, &runner_up, tiny, 1) == 1 && tiny[0] == '\0');
+
+    /* 10. Integration with sched_policy_tick(): CPU 61% vs 8% -> dispatches to 8% worker */
+    sched_hooks_t h;
+    memset(&h, 0, sizeof h);
+    h.snapshot_workers  = s4_snapshot;
+    h.reserve_resources = s4_reserve;
+    h.release_resources = s4_release;
+    h.dispatch          = s4_dispatch;
+
+    s4_nw = 2;
+    s4_workers[0] = make_worker(1001, WORKER_ALIVE, 4, 1024, 0); s4_workers[0].cpu_load_pct = 61;
+    s4_workers[1] = make_worker(1002, WORKER_ALIVE, 4, 1024, 0); s4_workers[1].cpu_load_pct = 8;
+    s4_dispatch_count = 0;
+    s4_dispatch_rc = 0;
+    CHECK(sched_policy_init(ALGO_FIFO, &h) == 0);
+
+    job_spec_t sp = make_spec3("ls", 1, 2);
+    uint32_t jid = 0;
+    job_state_t st;
+    char err[REASON_MAX_LEN];
+    CHECK(job_table_submit(&sp, "lordz", &jid, &st, err, sizeof err) == ERR_NONE);
+    sched_policy_tick();
+    CHECK(s4_dispatch_count == 1);
+    CHECK(s4_dispatched_jobs[0] == jid && s4_dispatched_workers[0] == 1002);
+
+    job_table_shutdown();
+    job_queue_shutdown();
+}
+
 /* TODO Step 8: quota boundary (exactly 50% is NOT over) */
 
 int main(void)
@@ -459,6 +556,7 @@ int main(void)
     test_queue_order_remove();
     test_step3_job_table_ops();
     test_step4_sched_policy();
+    test_step5_load_balance();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
