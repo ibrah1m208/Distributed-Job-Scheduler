@@ -209,6 +209,9 @@ typedef struct {
     job_t   *job;
     job_t    job_copy;
     uint32_t worker_id;
+    uint32_t runner_up;
+    size_t   cand_n;
+    char     reason[128];
     void    *cp_data;
     size_t   cp_len;
     uint32_t cp_seq;
@@ -347,15 +350,6 @@ void sched_policy_tick(void)
             continue;
         }
 
-        if (cand_n > 1 && runner_up != 0) {
-            log_line("SCHEDULER", "Job %u -> Worker %u (chosen over %u: %s)",
-                     (unsigned)j->id, (unsigned)chosen->id, (unsigned)runner_up,
-                     reason[0] ? reason : "tiebreaker");
-        } else {
-            log_line("SCHEDULER", "Job %u -> Worker %u (only qualifying worker)",
-                     (unsigned)j->id, (unsigned)chosen->id);
-        }
-
         /* Unlink from queue, update job & local worker snapshot, and defer network
          * dispatch() until AFTER job_table_lock() is released (Section 4A: status/nodes
          * must never block behind a large binary transfer). */
@@ -387,6 +381,9 @@ void sched_policy_tick(void)
         pd->job              = j;
         pd->job_copy         = *j;
         pd->worker_id        = chosen->id;
+        pd->runner_up        = runner_up;
+        pd->cand_n           = cand_n;
+        snprintf(pd->reason, sizeof pd->reason, "%s", reason);
         pd->cp_data          = cp_data;
         pd->cp_len           = cp_len;
         pd->cp_seq           = cp_seq;
@@ -415,13 +412,35 @@ void sched_policy_tick(void)
                 if (h->release_resources)
                     h->release_resources(pd->worker_id, j->spec.cores, j->spec.ram_mb, j->spec.gpus);
                 j->assigned_worker_id = JOB_NO_WORKER;
-                job_set_state(j, JOB_QUEUED, "dispatch failed");
-                job_queue_push_force(j);
+                j->dispatch_failures++;
+                if (j->dispatch_failures >= JOB_MAX_ATTEMPTS) {
+                    snprintf(j->fail_reason, sizeof j->fail_reason,
+                             "dispatch failed %u times", (unsigned)j->dispatch_failures);
+                    job_set_state(j, JOB_FAILED, j->fail_reason);
+                } else {
+                    job_set_state(j, JOB_QUEUED, "dispatch failed");
+                    job_queue_push_force(j);
+                }
             }
             job_table_unlock();
-        } else if (!pd->job_copy.is_path_cmd && pd->send_full_binary &&
-                   pd->job_copy.binary_sha1[0] != '\0') {
-            cache_map_add(pd->worker_id, pd->job_copy.binary_sha1);
+        } else {
+            if (pd->cand_n > 1 && pd->runner_up != 0) {
+                log_line("SCHEDULER", "Job %u -> Worker %u (chosen over %u: %s)",
+                         (unsigned)pd->job_copy.id, (unsigned)pd->worker_id,
+                         (unsigned)pd->runner_up,
+                         pd->reason[0] ? pd->reason : "tiebreaker");
+            } else {
+                log_line("SCHEDULER", "Job %u -> Worker %u (only qualifying worker)",
+                         (unsigned)pd->job_copy.id, (unsigned)pd->worker_id);
+            }
+            if (!pd->job_copy.is_path_cmd && pd->send_full_binary &&
+                pd->job_copy.binary_sha1[0] != '\0') {
+                cache_map_add(pd->worker_id, pd->job_copy.binary_sha1);
+            }
+            job_table_lock();
+            if (pd->job->state == JOB_RUNNING && pd->job->assigned_worker_id == pd->worker_id)
+                pd->job->dispatch_failures = 0;
+            job_table_unlock();
         }
     }
 

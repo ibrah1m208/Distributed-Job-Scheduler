@@ -256,11 +256,13 @@ static void test_step3_job_table_ops(void)
             assert(status.state == JOB_FAILED_PERMANENT);
     }
 
-    /* 5. on_stopped (STOP_PREEMPTED): requeues WITHOUT consuming an attempt */
+    /* 5. on_stopped (STOP_PREEMPTED): ignores stale worker_id, requeues on matching worker_id */
     uint32_t id4 = 0;
     assert(job_table_submit(&sp, "lordz", &id4, &st, err, sizeof err) == ERR_NONE);
     force_job_running(id4, 1005);
-    job_table_on_stopped(id4, STOP_PREEMPTED, "preempted");
+    job_table_on_stopped(id4, STOP_PREEMPTED, "stale", 9999);
+    assert(job_table_get_status(id4, &status) == ERR_NONE && status.state == JOB_RUNNING);
+    job_table_on_stopped(id4, STOP_PREEMPTED, "preempted", 1005);
     assert(job_table_get_status(id4, &status) == ERR_NONE);
     assert(status.state == JOB_QUEUED && status.attempts == 0);
 
