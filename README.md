@@ -35,7 +35,7 @@ make client
 ```
 **Step 2 - Start one (or more) worker(s)**
 ```shell
-./worker <scheduler-ip> <scheduler-port>
+./worker [<scheduler-ip> <scheduler-port>] -cores <num> -ram <MB> [-gpu <num>] [-discovery-port <port>]
 ```
 **Connect a client:**
 ```shell
@@ -50,7 +50,7 @@ make client
 
 
 # Start one worker
-./worker 127.0.0.1 8080
+./worker 127.0.0.1 8080 -cores 4 -ram 2048
 
 # Connect a Client
 ./client 127.0.0.1 8080
