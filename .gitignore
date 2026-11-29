@@ -4,7 +4,7 @@ obj/
 *.d
 *.dSYM/
 
-# compiled binaries (Makefile puts them in the repo root)
+# compiled binaries
 /scheduler
 /worker
 /client
@@ -16,6 +16,10 @@ obj/
 *.log
 core
 core.*
+
+# test files
+/test_*
+/tests/worker/bin
 
 # local backups
 *.bak*

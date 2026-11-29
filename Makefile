@@ -40,7 +40,7 @@ CLIENT_OBJS    = $(CLIENT_SRCS:src/%.c=$(OBJ_DIR)/%.o)
 ALL_OBJS = $(sort $(SCHEDULER_OBJS) $(WORKER_OBJS) $(CLIENT_OBJS))
 DEPS     = $(ALL_OBJS:.o=.d)
 
-# ---- Member 3 core unit tests (no sockets, no worker-table code needed) ----
+# ---- Unit tests (unified `make test` / `make test-all`, plus individual targets) ----
 CORE_TEST_SRCS = \
 	src/common/log.c src/common/util.c src/common/sha1.c \
 	src/scheduler/cache_map.c src/scheduler/checkpoint_store.c src/scheduler/cron.c \
@@ -48,7 +48,15 @@ CORE_TEST_SRCS = \
 	src/scheduler/load_balance.c src/scheduler/preempt.c src/scheduler/quota.c \
 	src/scheduler/sched_policy.c
 CORE_TEST_OBJS = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(CORE_TEST_SRCS))
-TEST_BIN = ./test_scheduler_core
+
+TEST_CORE_BIN           = ./test_scheduler_core
+TEST_WORKER_TABLE_BIN   = ./test_worker_table
+TEST_HEARTBEAT_BIN      = ./test_heartbeat
+TEST_WORKER_HANDLER_BIN = ./test_worker_handler
+TEST_CLIENT_HANDLER_BIN = ./test_client_handler
+
+TEST_BINS = $(TEST_CORE_BIN) $(TEST_WORKER_TABLE_BIN) $(TEST_HEARTBEAT_BIN) \
+            $(TEST_WORKER_HANDLER_BIN) $(TEST_CLIENT_HANDLER_BIN)
 
 ifeq ($(wildcard CLAUDE.md),)
 $(error CLAUDE.md is missing - Cannot proceed with build.)
@@ -58,7 +66,7 @@ ifeq ($(wildcard AGENTS.md),)
 $(error AGENTS.md is missing - Cannot proceed with build.)
 endif
 
-.PHONY: all clean test clean-tests
+.PHONY: all clean test test-all test-core test-worker-table test-heartbeat test-worker-handler test-client-handler clean-tests
 
 all: $(SCHEDULER_BIN) $(WORKER_BIN) $(CLIENT_BIN)
 
@@ -80,14 +88,44 @@ $(OBJ_DIR)/%.o: src/%.c
 
 -include $(DEPS)
 
-test: $(TEST_BIN)
-	$(TEST_BIN)
+TEST_CFLAGS = $(filter-out -MMD -MP,$(CFLAGS))
 
-$(TEST_BIN): tests/test_scheduler_core.c $(CORE_TEST_OBJS)
-	$(CC) $(filter-out -MMD -MP,$(CFLAGS)) tests/test_scheduler_core.c $(CORE_TEST_OBJS) -o $@ $(LDFLAGS)
+test: test-all
+
+test-all: test-core test-worker-table test-heartbeat test-worker-handler test-client-handler
+
+test-core: $(TEST_CORE_BIN)
+	$(TEST_CORE_BIN)
+
+test-worker-table: $(TEST_WORKER_TABLE_BIN)
+	$(TEST_WORKER_TABLE_BIN)
+
+test-heartbeat: $(TEST_HEARTBEAT_BIN)
+	$(TEST_HEARTBEAT_BIN)
+
+test-worker-handler: $(TEST_WORKER_HANDLER_BIN)
+	$(TEST_WORKER_HANDLER_BIN)
+
+test-client-handler: $(TEST_CLIENT_HANDLER_BIN)
+	$(TEST_CLIENT_HANDLER_BIN)
+
+$(TEST_CORE_BIN): tests/test_scheduler_core.c $(CORE_TEST_OBJS)
+	$(CC) $(TEST_CFLAGS) tests/test_scheduler_core.c $(CORE_TEST_OBJS) -o $@ $(LDFLAGS)
+
+$(TEST_WORKER_TABLE_BIN): tests/test_worker_table.c $(OBJ_DIR)/common/log.o $(OBJ_DIR)/common/net.o
+	$(CC) $(TEST_CFLAGS) tests/test_worker_table.c $(OBJ_DIR)/common/log.o $(OBJ_DIR)/common/net.o -o $@ $(LDFLAGS)
+
+$(TEST_HEARTBEAT_BIN): tests/test_heartbeat.c $(OBJ_DIR)/common/log.o $(OBJ_DIR)/common/net.o
+	$(CC) $(TEST_CFLAGS) tests/test_heartbeat.c $(OBJ_DIR)/common/log.o $(OBJ_DIR)/common/net.o -o $@ $(LDFLAGS)
+
+$(TEST_WORKER_HANDLER_BIN): tests/test_worker_handler.c $(OBJ_DIR)/scheduler/worker_handler.o $(OBJ_DIR)/common/log.o $(OBJ_DIR)/common/net.o
+	$(CC) $(TEST_CFLAGS) tests/test_worker_handler.c $(OBJ_DIR)/scheduler/worker_handler.o $(OBJ_DIR)/common/log.o $(OBJ_DIR)/common/net.o -o $@ $(LDFLAGS)
+
+$(TEST_CLIENT_HANDLER_BIN): tests/test_client_handler.c $(OBJ_DIR)/scheduler/client_handler.o $(OBJ_DIR)/common/log.o $(OBJ_DIR)/common/net.o
+	$(CC) $(TEST_CFLAGS) tests/test_client_handler.c $(OBJ_DIR)/scheduler/client_handler.o $(OBJ_DIR)/common/log.o $(OBJ_DIR)/common/net.o -o $@ $(LDFLAGS)
 
 clean-tests:
-	rm -f $(TEST_BIN)
+	rm -f $(TEST_BINS)
 
 clean: clean-tests
 	rm -rf $(OBJ_DIR) $(SCHEDULER_BIN) $(WORKER_BIN) $(CLIENT_BIN)
