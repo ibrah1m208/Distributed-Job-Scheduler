@@ -16,20 +16,28 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
+
+/* A client that stops reading must not stall whoever is sending to it:
+ * notify_event can run with job_table_lock held, so a blocked send would
+ * freeze the scheduling pass. After this long, the send fails and the
+ * client is dropped (its own thread then cleans up). */
+#define CLIENT_SEND_TIMEOUT_SEC  2
 
 /* ================================================================== */
 /* Client registry                                                     */
 /* ================================================================== */
 
-/* One connected client. `fd` is written under BOTH g_reg_lock and send_mtx,
- * and read by senders under send_mtx alone (same pattern as worker_table). */
+/* One connected client. `fd`, `in_use` and `conn_id` are written under BOTH
+ * g_reg_lock and send_mtx, so senders may read them under send_mtx alone
+ * (same pattern as worker_table). */
 typedef struct {
     bool            in_use;
     uint64_t        conn_id;          /* unique per connection (two "kg"s differ) */
     char            user[USERNAME_MAX_LEN + 1];
     char            ip[46];
-    int             fd;               /* -1 once disconnected */
+    int             fd;               /* -1 until activated, and once disconnected */
     uint32_t        following_job;    /* Section 6: 0 = not following */
     pthread_mutex_t send_mtx;
 } client_slot_t;
@@ -38,52 +46,86 @@ static pthread_mutex_t g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static client_slot_t   g_clients[MAX_CLIENTS];
 static uint64_t        g_next_conn = 1;
 
-/* Add a client. Returns its slot, or NULL if full. */
-static client_slot_t *reg_add(int fd, const char *ip, const char *user)
+/* Reserve a slot for a client. fd stays -1 for now, so notify_event skips
+ * the slot until reg_activate(): nothing may reach the client before its
+ * MSG_LOGIN_ACK. Returns the slot, or NULL if full.
+ * (A slot pointer stays valid while its own handler thread runs: only
+ *  reg_remove(), called by that same thread, frees it.) */
+static client_slot_t *reg_add(const char *ip, const char *user)
 {
-    /* TODO:
-     *  1. lock(g_reg_lock); find the first !in_use slot; none -> unlock, return NULL.
-     *  2. lock(send_mtx); s->fd = fd; unlock(send_mtx);
-     *  3. in_use = true; conn_id = g_next_conn++; copy user, ip (bounded);
-     *     following_job = 0.
-     *  4. unlock; return s.
-     *  (A slot pointer stays valid while its own handler thread runs: only
-     *   reg_remove(), called by that same thread, frees it.)
-     */
-    (void)fd; (void)ip; (void)user;
-    return NULL;
+    pthread_mutex_lock(&g_reg_lock);
+
+    client_slot_t *s = NULL;
+    for (size_t i = 0; i < MAX_CLIENTS && !s; i++) {
+        if (!g_clients[i].in_use)
+            s = &g_clients[i];
+    }
+    if (s) {
+        pthread_mutex_lock(&s->send_mtx);
+        s->fd      = -1;
+        s->in_use  = true;
+        s->conn_id = g_next_conn++;
+        pthread_mutex_unlock(&s->send_mtx);
+
+        snprintf(s->user, sizeof s->user, "%s", user ? user : "?");
+        snprintf(s->ip, sizeof s->ip, "%s", ip ? ip : "?");
+        s->following_job = 0;
+    }
+
+    pthread_mutex_unlock(&g_reg_lock);
+    return s;
+}
+
+/* Publish the socket: from now on replies and events can be sent. */
+static void reg_activate(client_slot_t *s, int fd)
+{
+    pthread_mutex_lock(&g_reg_lock);
+    pthread_mutex_lock(&s->send_mtx);
+    s->fd = fd;
+    pthread_mutex_unlock(&s->send_mtx);
+    pthread_mutex_unlock(&g_reg_lock);
 }
 
 /* Remove a client: detach fd under its send lock (so notify_event can't write
  * to a closed / reused fd number), then free the slot. Caller closes fd after. */
 static void reg_remove(client_slot_t *s)
 {
-    /* TODO:
-     *  lock(g_reg_lock);
-     *  lock(s->send_mtx); s->fd = -1; unlock(s->send_mtx);
-     *  s->in_use = false; s->following_job = 0;
-     *  unlock(g_reg_lock);
-     */
-    (void)s;
+    pthread_mutex_lock(&g_reg_lock);
+    pthread_mutex_lock(&s->send_mtx);
+    s->fd     = -1;
+    s->in_use = false;
+    pthread_mutex_unlock(&s->send_mtx);
+    s->following_job = 0;
+    pthread_mutex_unlock(&g_reg_lock);
+}
+
+/* One frame on s->fd. Caller holds s->send_mtx. A failed send (peer gone,
+ * or stuck past CLIENT_SEND_TIMEOUT_SEC) may have left half a frame on the
+ * wire, so the stream is broken: shut it down, which wakes the client's own
+ * thread out of recv() so it cleans up. */
+static int locked_send(client_slot_t *s, uint16_t type, const void *payload, uint32_t len)
+{
+    if (s->fd < 0)
+        return -1;
+    if (net_send_msg(s->fd, type, payload, len) < 0) {
+        shutdown(s->fd, SHUT_RDWR);
+        return -1;
+    }
+    return 0;
 }
 
 /* Send one frame to this client under its send lock. 0 / -1. */
 static int client_send(client_slot_t *s, uint16_t type, const void *payload, uint32_t len)
 {
-    /* TODO:
-     *  lock(s->send_mtx);
-     *  rc = s->fd >= 0 ? net_send_msg(s->fd, type, payload, len) : -1;
-     *  unlock(s->send_mtx); return rc;
-     */
-    (void)s; (void)type; (void)payload; (void)len;
-    return -1;
+    pthread_mutex_lock(&s->send_mtx);
+    int rc = locked_send(s, type, payload, len);
+    pthread_mutex_unlock(&s->send_mtx);
+    return rc;
 }
 
 static int send_text(client_slot_t *s, const char *text)
 {
-    /* TODO: return client_send(s, MSG_TEXT_RESP, text, (uint32_t)strlen(text)); */
-    (void)s; (void)text;
-    return -1;
+    return client_send(s, MSG_TEXT_RESP, text, (uint32_t)strlen(text));
 }
 
 static int send_error(client_slot_t *s, proto_err_t code, const char *fmt, ...)
@@ -91,152 +133,265 @@ static int send_error(client_slot_t *s, proto_err_t code, const char *fmt, ...)
 
 static int send_error(client_slot_t *s, proto_err_t code, const char *fmt, ...)
 {
-    /* TODO:
-     *  msg_error_t e; memset(&e, 0, sizeof e);
-     *  e.code = (int32_t)htonl((uint32_t)code);
-     *  vsnprintf(e.msg, sizeof e.msg, fmt, ap);
-     *  return client_send(s, MSG_ERROR, &e, sizeof e);
-     *  (The client prints "Error: <msg>" — see commands_print_reply.)
-     */
-    (void)s; (void)code; (void)fmt;
-    return -1;
+    msg_error_t e;
+    memset(&e, 0, sizeof e);
+    e.code = (int32_t)htonl((uint32_t)code);
+
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(e.msg, sizeof e.msg, fmt, ap);
+    va_end(ap);
+
+    /* The client prints "Error: <msg>" (commands_print_reply). */
+    return client_send(s, MSG_ERROR, &e, sizeof e);
+}
+
+/* Append formatted text at buf + *off without overflowing (same as worker_table.c).
+ * Returns 0, or -1 once the buffer is full (output stays NUL-terminated). */
+static int append(char *buf, size_t len, size_t *off, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+
+static int append(char *buf, size_t len, size_t *off, const char *fmt, ...)
+{
+    if (*off >= len)
+        return -1;
+
+    va_list ap;
+    va_start(ap, fmt);
+    int w = vsnprintf(buf + *off, len - *off, fmt, ap);
+    va_end(ap);
+
+    if (w < 0)
+        return -1;
+    if ((size_t)w >= len - *off) {               /* truncated: buffer is full */
+        *off = len - 1;
+        return -1;
+    }
+    *off += (size_t)w;
+    return 0;
 }
 
 /* ================================================================== */
 /* Requests                                                            */
+/* Each returns 0 to keep the client, -1 if a send failed (it's gone). */
 /* ================================================================== */
 
 /* `nodes` (Section 3). Answered from the worker table snapshot: no waiting. */
 static int on_nodes(client_slot_t *c, const msg_header_t *h)
 {
-    /* TODO:
-     *  1. h->len != 0 -> send_error(c, ERR_BAD_REQUEST, "bad nodes request"); return 0.
-     *  2. char *text = malloc(CLIENT_TEXT_MAX);  (8 KB: heap, not stack)
-     *     worker_table_format_nodes(text, CLIENT_TEXT_MAX);
-     *  3. rc = send_text(c, text); free(text); return rc;
-     */
-    (void)c; (void)h;
+    if (h->len != 0)
+        return send_error(c, ERR_BAD_REQUEST, "bad nodes request");
+
+    char *text = malloc(CLIENT_TEXT_MAX);        /* 8 KB: heap, not stack */
+    if (!text)
+        return send_error(c, ERR_BAD_REQUEST, "scheduler out of memory");
+
+    worker_table_format_nodes(text, CLIENT_TEXT_MAX);
+    int rc = send_text(c, text);
+    free(text);
+    return rc;
+}
+
+/* Reply to a submit: the status/id pair, plus the reason as an error line. */
+static int submit_reply(client_slot_t *c, proto_err_t e, uint32_t id, const char *reason)
+{
+    msg_submit_resp_t r = { (int32_t)htonl((uint32_t)e), htonl(id) };
+    if (client_send(c, MSG_SUBMIT_RESP, &r, sizeof r) < 0)
+        return -1;
+    if (e != ERR_NONE && e != ERR_QUEUE_FULL && reason && reason[0])
+        return send_error(c, e, "%s", reason);
     return 0;
 }
 
 /* `submit` (Section 3). */
 static int on_submit(client_slot_t *c, const msg_header_t *h, const char *buf)
 {
-    /* TODO:
-     *  1. h->len != sizeof(msg_submit_t) -> send_error(BAD_REQUEST, "bad submit"); return 0.
-     *     msg_submit_t m; memcpy(&m, buf, sizeof m);
-     *
-     *  2. Convert + validate (never trust the client; it's a second check):
-     *       binary: force m.binary[PATH_MAX_LEN-1] = '\0'; must not be empty.
-     *       cores, ram_mb, time_sec = ntohl(...) must be > 0;
-     *       prio = ntohl(m.prio) in 1..JOB_PRIO_MAX; gpus = ntohl(m.gpus) (0 ok).
-     *     Bad -> reply MSG_SUBMIT_RESP { htonl(ERR_BAD_REQUEST), 0 } or a MSG_ERROR
-     *     with the reason (pick one and make the client print it).
-     *
-     *  3. job_spec_t spec; memset(&spec, 0, sizeof spec);
-     *     copy binary into spec.binary_path; spec.cores/ram_mb/time_sec/prio/gpus.
-     *     (preemptible, group_id, depends_on_ids, cron_every_sec stay 0 until
-     *      Member 3's sections add them to msg_submit_t.)
-     *
-     *  4. uint32_t id = 0; job_state_t st; char err[REASON_MAX_LEN] = "";
-     *     proto_err_t e = job_table_submit(&spec, c->user, &id, &st, err, sizeof err);
-     *     (Member 3: queue-full, PATH-vs-file detection, SHA-1, binary_size.
-     *      ASK THEM: who logs "Job 7 SUBMITTED by lordz" (PDF Section 3)?
-     *      If they don't, log it here when e == ERR_NONE.)
-     *
-     *  5. msg_submit_resp_t r = { (int32_t)htonl((uint32_t)e), htonl(id) };
-     *     client_send(c, MSG_SUBMIT_RESP, &r, sizeof r);
-     *     (Client prints "Job submitted / Job ID assigned: N", or "queue is
-     *      full" for ERR_QUEUE_FULL — PDF Section 4A: the submit must not
-     *      block and the job must not vanish silently.)
-     *     If e is another error and err[0], also send_error(c, e, "%s", err).
-     *
-     *  6. e == ERR_NONE -> sched_policy_kick();   (sched_policy.h: kick on submit)
-     */
-    (void)c; (void)h; (void)buf;
-    return 0;
+    if (h->len != sizeof(msg_submit_t))
+        return submit_reply(c, ERR_BAD_REQUEST, 0, "bad submit request");
+
+    msg_submit_t m;
+    memcpy(&m, buf, sizeof m);
+
+    /* Convert + validate: never trust the client (this is a second check). */
+    m.binary[PATH_MAX_LEN - 1] = '\0';
+    uint32_t cores = ntohl(m.cores), ram_mb = ntohl(m.ram_mb), time_sec = ntohl(m.time_sec);
+    uint32_t prio  = ntohl(m.prio),  gpus   = ntohl(m.gpus);
+
+    const char *bad = NULL;
+    if (m.binary[0] == '\0')                 bad = "binary must not be empty";
+    else if (cores == 0)                     bad = "-cores must be > 0";
+    else if (ram_mb == 0)                    bad = "-ram must be > 0";
+    else if (time_sec == 0)                  bad = "-time must be > 0";
+    else if (prio < 1 || prio > JOB_PRIO_MAX) bad = "-prio must be 1-3";
+    if (bad)
+        return submit_reply(c, ERR_BAD_REQUEST, 0, bad);
+
+    /* preemptible, group_id, depends_on_ids, cron_every_sec stay 0 until
+     * Member 3's sections add them to msg_submit_t. */
+    job_spec_t spec;
+    memset(&spec, 0, sizeof spec);
+    snprintf(spec.binary_path, sizeof spec.binary_path, "%s", m.binary);
+    spec.cores    = cores;
+    spec.ram_mb   = ram_mb;
+    spec.time_sec = time_sec;
+    spec.prio     = prio;
+    spec.gpus     = gpus;
+
+    /* Member 3: queue-full, PATH-vs-file detection, SHA-1, binary_size.
+     * Never blocks: a full queue comes back as ERR_QUEUE_FULL (Section 4A). */
+    uint32_t id = 0;
+    job_state_t st = JOB_QUEUED;
+    char err[REASON_MAX_LEN] = "";
+    proto_err_t e = job_table_submit(&spec, c->user, &id, &st, err, sizeof err);
+
+    if (e == ERR_NONE) {
+        /* PDF Section 3. ASK MEMBER 3: if job_table_submit already logs this,
+         * delete this line so it isn't printed twice. */
+        log_line(NULL, "Job %u SUBMITTED by %s", (unsigned)id, c->user);
+    }
+
+    /* Client prints "Job submitted / Job ID assigned: N", or "queue is full". */
+    int rc = submit_reply(c, e, id, err);
+
+    if (e == ERR_NONE)
+        sched_policy_kick();                     /* sched_policy.h: kick on submit */
+    return rc;
 }
 
-/* Turn a status snapshot into text (PDF Section 3 example + later sections). */
+/* Turn a status snapshot into text (PDF Section 3 example + later sections).
+ * PDF: "The status and nodes layouts are illustrations. What matters is that
+ * you show the same information." */
 static void format_status(const job_status_t *s, char *out, size_t len)
 {
-    /* TODO: build with snprintf / an append helper (copy append() from worker_table.c):
-     *    [Job 1] Status: QUEUED
-     *    [Job 1] User: lordz
-     *    [Job 1] Assigned to: None            (or "Worker 1002" if assigned_worker_id)
-     *  Add when non-empty / relevant (later sections — cheap to show now):
-     *    [Job 1] Attempts: 2/3                (attempts > 0, Section 4C)
-     *    [Job 1] Exit code: 1 / Signal: 11     (finished)
-     *    [Job 1] Reason: <fail_reason>         (FAILED / FAILED_PERMANENT)
-     *    [Job 1] RAM: <current>/<limit> MB (peak <peak>), CPU: <cpu> s, Page faults: <pf>  (5D)
-     *    [Job 1] Waiting on <remaining_deps> dependencies                  (Section 8)
-     *    [Job 1] Checkpoint #<seq>, <size> bytes, <age> s ago             (Section 14)
-     *  PDF: "The status and nodes layouts are illustrations. What matters is
-     *  that you show the same information."
-     */
-    (void)s; (void)out; (void)len;
+    size_t off = 0;
+    unsigned id = (unsigned)s->id;
+    out[0] = '\0';
+
+    append(out, len, &off, "[Job %u] Status: %s\n", id, job_state_str(s->state));
+    append(out, len, &off, "[Job %u] User: %s\n", id, s->user);
+    if (s->assigned_worker_id != JOB_NO_WORKER)
+        append(out, len, &off, "[Job %u] Assigned to: Worker %u\n", id, (unsigned)s->assigned_worker_id);
+    else
+        append(out, len, &off, "[Job %u] Assigned to: None\n", id);
+
+    if (s->attempts > 0)                         /* Section 4C */
+        append(out, len, &off, "[Job %u] Attempts: %u/%u\n", id,
+               (unsigned)s->attempts, (unsigned)JOB_MAX_ATTEMPTS);
+
+    if (s->state == JOB_COMPLETED || s->state == JOB_FAILED || s->state == JOB_FAILED_PERMANENT)
+        append(out, len, &off, "[Job %u] Exit code: %d / Signal: %d\n", id,
+               (int)s->exit_code, (int)s->term_signal);
+
+    if (s->fail_reason[0])
+        append(out, len, &off, "[Job %u] Reason: %s\n", id, s->fail_reason);
+
+    if (s->state == JOB_RUNNING || s->peak_ram_mb > 0)   /* Section 5D */
+        append(out, len, &off,
+               "[Job %u] RAM: %u/%u MB (peak %u MB), CPU: %.1f s, Page faults: %llu\n", id,
+               (unsigned)s->current_ram_mb, (unsigned)s->ram_limit_mb, (unsigned)s->peak_ram_mb,
+               s->cpu_time_sec, (unsigned long long)s->page_faults);
+
+    if (s->group_id)                             /* Section 8 */
+        append(out, len, &off, "[Job %u] Group: %u\n", id, (unsigned)s->group_id);
+    if (s->state == JOB_WAITING && s->remaining_deps > 0)
+        append(out, len, &off, "[Job %u] Waiting on %u dependencies\n", id,
+               (unsigned)s->remaining_deps);
+
+    if (s->cron_template_id)                     /* Section 12 */
+        append(out, len, &off, "[Job %u] Cron template: %u\n", id, (unsigned)s->cron_template_id);
+
+    if (s->has_checkpoint)                       /* Section 14 */
+        append(out, len, &off, "[Job %u] Checkpoint #%u, %u bytes, %.0f s ago\n", id,
+               (unsigned)s->ckpt_seq, (unsigned)s->ckpt_size, s->ckpt_age_sec);
+}
+
+/* Read the msg_job_ref_t of status / cancel. 0 and *id, or -1 (wrong size). */
+static int read_job_ref(const msg_header_t *h, const char *buf, uint32_t *id)
+{
+    if (h->len != sizeof(msg_job_ref_t))
+        return -1;
+    msg_job_ref_t ref;
+    memcpy(&ref, buf, sizeof ref);
+    *id = ntohl(ref.job_id);
+    return 0;
 }
 
 /* `status <id>` (Section 3, 4A: answered immediately). */
 static int on_status(client_slot_t *c, const msg_header_t *h, const char *buf)
 {
-    /* TODO:
-     *  1. h->len != sizeof(msg_job_ref_t) -> BAD_REQUEST.
-     *  2. id = ntohl(ref.job_id);
-     *     job_status_t s; e = job_table_get_status(id, &s);
-     *     e != ERR_NONE -> send_error(c, e, "Job %u not found", id); return 0.
-     *  3. Owner check? The PDF says only the OWNER gets a job's EVENTS; it
-     *     says nothing about status. Showing anyone's status is the simple,
-     *     defensible choice (status even shows "User: <owner>").
-     *  4. char *text = malloc(CLIENT_TEXT_MAX); format_status(&s, text, ...);
-     *     send_text(c, text); free(text).
-     */
-    (void)c; (void)h; (void)buf; (void)format_status;
-    return 0;
+    uint32_t id;
+    if (read_job_ref(h, buf, &id) < 0)
+        return send_error(c, ERR_BAD_REQUEST, "bad status request");
+
+    job_status_t s;
+    proto_err_t e = job_table_get_status(id, &s);
+    if (e != ERR_NONE)
+        return send_error(c, e, "Job %u not found", (unsigned)id);
+
+    /* Anyone may see any job's status (the PDF only limits EVENTS to the
+     * owner, and status shows "User: <owner>" anyway). */
+    char *text = malloc(CLIENT_TEXT_MAX);
+    if (!text)
+        return send_error(c, ERR_BAD_REQUEST, "scheduler out of memory");
+    format_status(&s, text, CLIENT_TEXT_MAX);
+    int rc = send_text(c, text);
+    free(text);
+    return rc;
 }
 
 /* `cancel <id>` (Section 3, 5C). */
 static int on_cancel(client_slot_t *c, const msg_header_t *h, const char *buf)
 {
-    /* TODO:
-     *  1. size check; id = ntohl(ref.job_id).
-     *  2. e = job_table_cancel(id, c->user);
-     *     (Member 3 decides ownership -> ERR_NOT_OWNER, sends MSG_JOB_KILL via
-     *      the kill hook, logs "Job 3 RUNNING -> CANCELLED (kill sent,
-     *      requested by mdot)" — PDF Section 3.)
-     *  3. e == ERR_NONE      -> send_text(c, "[Client] Cancel requested for Job N.")
-     *                           (the state change itself arrives as an [Event])
-     *     e == ERR_NO_SUCH_JOB -> send_error(c, e, "Job %u not found", id)
-     *     e == ERR_NOT_OWNER   -> send_error(c, e, "Job %u belongs to another user", id)
-     *     else                 -> send_error(c, e, "Cannot cancel Job %u", id)
-     *  4. e == ERR_NONE -> sched_policy_kick();  (freed resources)
-     */
-    (void)c; (void)h; (void)buf;
-    return 0;
+    uint32_t id;
+    if (read_job_ref(h, buf, &id) < 0)
+        return send_error(c, ERR_BAD_REQUEST, "bad cancel request");
+
+    /* Member 3 checks ownership, sends the kill through the hook and logs
+     * "Job 3 RUNNING -> CANCELLED (kill sent, requested by mdot)". */
+    proto_err_t e = job_table_cancel(id, c->user);
+
+    if (e == ERR_NONE) {
+        char text[96];
+        snprintf(text, sizeof text, "[Client] Cancel requested for Job %u.", (unsigned)id);
+        int rc = send_text(c, text);             /* the state change arrives as an [Event] */
+        sched_policy_kick();                     /* freed resources */
+        return rc;
+    }
+    if (e == ERR_NO_SUCH_JOB)
+        return send_error(c, e, "Job %u not found", (unsigned)id);
+    if (e == ERR_NOT_OWNER)
+        return send_error(c, e, "Job %u belongs to another user", (unsigned)id);
+    return send_error(c, e, "Cannot cancel Job %u", (unsigned)id);
 }
 
-/* `logs <id> [-f]` and Ctrl+C detach (Section 6 — later). */
+/* `logs <id> [-f]` (Section 6 — later). */
 static int on_logs(client_slot_t *c, const msg_header_t *h, const char *buf)
 {
+    (void)buf;
+    if (h->len != sizeof(msg_logs_req_t))
+        return send_error(c, ERR_BAD_REQUEST, "bad logs request");
+
     /* TODO (Section 6, log_buffer.c):
-     *  1. size check (sizeof(msg_logs_req_t)); id = ntohl(r.job_id); follow = r.follow.
-     *  2. Job must exist (job_table_get_status) -> else send_error(NO_SUCH_JOB).
-     *  3. Send what's in the 64 KB ring buffer so far as MSG_LOG_CHUNK(s).
-     *  4. follow -> set c->following_job = id (under g_reg_lock),
-     *     log_line(NULL, "Client '%s' following Job %u logs", c->user, id);  (PDF)
-     *     else  -> done (maybe a MSG_TEXT_RESP "--- end of logs ---" so the
-     *              client knows when to show the prompt again).
-     *  Until Section 6: send_text(c, "logs: not implemented yet").
-     */
-    (void)c; (void)h; (void)buf;
-    return 0;
+     *  - job must exist (job_table_get_status) else ERR_NO_SUCH_JOB;
+     *  - send the 64 KB ring buffer so far as MSG_LOG_CHUNK(s);
+     *  - follow: c->following_job = id (under g_reg_lock) and
+     *    log_line(NULL, "Client '%s' following Job %u logs", c->user, id);
+     *    else end with a MSG_TEXT_RESP "--- end of logs ---". */
+    return send_text(c, "logs: not implemented yet");
 }
 
 static int on_logs_detach(client_slot_t *c, const msg_header_t *h)
 {
-    /* TODO (Section 6): h->len != 0 -> BAD_REQUEST; lock registry;
-     *       c->following_job = 0; unlock; log "Client 'x' stopped following Job N". */
-    (void)c; (void)h;
+    if (h->len != 0)
+        return send_error(c, ERR_BAD_REQUEST, "bad logs detach request");
+
+    pthread_mutex_lock(&g_reg_lock);
+    uint32_t was = c->following_job;
+    c->following_job = 0;
+    pthread_mutex_unlock(&g_reg_lock);
+
+    if (was)
+        log_line(NULL, "Client '%s' stopped following Job %u", c->user, (unsigned)was);
     return 0;
 }
 
@@ -244,21 +399,18 @@ static int on_logs_detach(client_slot_t *c, const msg_header_t *h)
  * (send failed = it's gone). Malformed requests get an error reply, not a drop. */
 static int handle_request(client_slot_t *c, const msg_header_t *h, const char *buf)
 {
-    /* TODO:
-     *  switch on h->type:
-     *    MSG_NODES_REQ   -> on_nodes(c, h)
-     *    MSG_SUBMIT      -> on_submit(c, h, buf)
-     *    MSG_STATUS_REQ  -> on_status(c, h, buf)
-     *    MSG_CANCEL_REQ  -> on_cancel(c, h, buf)
-     *    MSG_LOGS_REQ    -> on_logs(c, h, buf)
-     *    MSG_LOGS_DETACH -> on_logs_detach(c, h)
-     *    TODO (M3/M4): migrate, crons, cancel-cron
-     *    default -> send_error(c, ERR_BAD_REQUEST, "Unknown request type %u", type), 0
-     */
-    (void)c; (void)h; (void)buf;
-    (void)on_nodes; (void)on_submit; (void)on_status; (void)on_cancel;
-    (void)on_logs; (void)on_logs_detach; (void)send_text; (void)send_error;
-    return 0;
+    int rc;
+    if (h->type == MSG_NODES_REQ)        rc = on_nodes(c, h);
+    else if (h->type == MSG_SUBMIT)      rc = on_submit(c, h, buf);
+    else if (h->type == MSG_STATUS_REQ)  rc = on_status(c, h, buf);
+    else if (h->type == MSG_CANCEL_REQ)  rc = on_cancel(c, h, buf);
+    else if (h->type == MSG_LOGS_REQ)    rc = on_logs(c, h, buf);
+    else if (h->type == MSG_LOGS_DETACH) rc = on_logs_detach(c, h);
+    /* TODO (M3/M4): migrate, crons, cancel-cron */
+    else
+        rc = send_error(c, ERR_BAD_REQUEST, "Unknown request type %u", (unsigned)h->type);
+
+    return rc < 0 ? -1 : 0;
 }
 
 /* ================================================================== */
@@ -267,80 +419,134 @@ static int handle_request(client_slot_t *c, const msg_header_t *h, const char *b
 
 int client_handler_init(void)
 {
-    /* TODO: memset(g_clients, 0, ...); for each slot: fd = -1;
-     *       pthread_mutex_init(&send_mtx, NULL) (fail -> log, return -1).
-     *       Init ONCE here, never per connection (same reason as worker_table). */
+    memset(g_clients, 0, sizeof g_clients);
+
+    /* Init ONCE here, never per connection (same reason as worker_table). */
+    for (size_t i = 0; i < MAX_CLIENTS; i++) {
+        g_clients[i].fd = -1;
+        if (pthread_mutex_init(&g_clients[i].send_mtx, NULL) != 0) {
+            log_line(NULL, "ERROR: client registry: cannot init send mutex");
+            return -1;
+        }
+    }
     return 0;
 }
 
 void client_handler_run(int fd, const char *ip, const char *username)
 {
-    /* TODO:
-     *  1. c = reg_add(fd, ip, username);
-     *     NULL -> log "ERROR: too many clients, rejecting '<user>' from <ip>";
-     *             send MSG_ERROR directly on fd ("Scheduler full"); close(fd); return.
-     *
-     *  2. client_send(c, MSG_LOGIN_ACK, NULL, 0) < 0 -> goto gone.
-     *     log_line(NULL, "Client '%s' logged in from %s", user, ip);
-     *     (Two clients with the same name are fine: PDF "Just don't reject or
-     *      discard the second one". Each has its own slot + conn_id.)
-     *
-     *  3. Receive loop (buffer: CLIENT_RX_MAX is small -> stack is fine):
-     *       char buf[CLIENT_RX_MAX]; msg_header_t h;
-     *       while (net_recv_msg(fd, &h, buf, sizeof buf) == 1)
-     *           if (handle_request(c, &h, buf) < 0) break;
-     *     A request bigger than CLIENT_RX_MAX or with bad magic makes
-     *     net_recv_msg return -1 -> the client is dropped (its framing is broken).
-     *
-     *  4. gone:
-     *       reg_remove(c);                   // BEFORE close: detaches fd
-     *       log_line(NULL, "Client '%s' disconnected", user);
-     *       close(fd);
-     *     (The client reconnects by itself and logs in again without a prompt.)
-     */
-    (void)fd; (void)ip; (void)username;
-    (void)reg_add; (void)reg_remove; (void)client_send; (void)handle_request;
-    (void)g_next_conn; (void)g_reg_lock; (void)g_clients;
+    const char *user = username ? username : "?";
+
+    /* A stuck client must not block senders forever (see CLIENT_SEND_TIMEOUT_SEC). */
+    struct timeval tv = { .tv_sec = CLIENT_SEND_TIMEOUT_SEC, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+
+    /* 1. Reserve a slot (not visible to notify_event yet). */
+    client_slot_t *c = reg_add(ip, user);
+    if (!c) {
+        log_line(NULL, "ERROR: too many clients, rejecting '%s' from %s", user, ip ? ip : "?");
+        msg_error_t e;
+        memset(&e, 0, sizeof e);
+        e.code = (int32_t)htonl((uint32_t)ERR_BAD_REQUEST);
+        snprintf(e.msg, sizeof e.msg, "Scheduler full");
+        net_send_msg(fd, MSG_ERROR, &e, sizeof e);   /* not registered: send directly */
+        close(fd);
+        return;
+    }
+
+    /* 2. ACK first, directly on fd: nobody else can send to it yet, so it is
+     *    guaranteed to be the first frame the client sees. Then publish the fd. */
+    if (net_send_msg(fd, MSG_LOGIN_ACK, NULL, 0) == 0) {
+        reg_activate(c, fd);
+        /* Two clients with the same name are fine (PDF: "Just don't reject or
+         * discard the second one"): each has its own slot + conn_id. */
+        log_line(NULL, "Client '%s' logged in from %s", user, ip ? ip : "?");
+
+        /* 3. Receive loop. CLIENT_RX_MAX is small: the stack is fine.
+         *    Too big or bad magic -> net_recv_msg returns -1 -> client dropped. */
+        char buf[CLIENT_RX_MAX];
+        msg_header_t h;
+        while (net_recv_msg(fd, &h, buf, sizeof buf) == 1) {
+            if (handle_request(c, &h, buf) < 0)
+                break;
+        }
+    }
+
+    /* 4. Gone. reg_remove BEFORE close: detaches fd. The client reconnects
+     *    by itself and logs in again without a prompt. */
+    reg_remove(c);
+    log_line(NULL, "Client '%s' disconnected", user);
+    close(fd);
 }
 
 /* ================================================================== */
 /* Hook + Section 6 fan-out                                            */
 /* ================================================================== */
 
+/* Send one frame to every client that matches.
+ * The registry lock is held only to test the match and note the slot's
+ * conn_id; it is released BEFORE waiting for the client's send lock. So a
+ * client whose own thread is stuck mid-send (up to CLIENT_SEND_TIMEOUT_SEC)
+ * only delays its own events, never everyone else's, logins or disconnects.
+ * Under the send lock, conn_id is checked again: if the slot was freed or
+ * reused in between, that event is not sent to the newcomer.
+ * A send failure shuts that client down (locked_send); its thread cleans up. */
+static void fan_out(bool (*match)(const client_slot_t *s, const void *key), const void *key,
+                    uint16_t type, const void *payload, uint32_t len)
+{
+    for (size_t i = 0; i < MAX_CLIENTS; i++) {
+        client_slot_t *s = &g_clients[i];
+
+        pthread_mutex_lock(&g_reg_lock);
+        bool hit = s->in_use && match(s, key);
+        uint64_t conn = s->conn_id;
+        pthread_mutex_unlock(&g_reg_lock);
+
+        if (!hit)
+            continue;
+
+        pthread_mutex_lock(&s->send_mtx);
+        if (s->in_use && s->conn_id == conn)     /* still the same connection */
+            locked_send(s, type, payload, len);
+        pthread_mutex_unlock(&s->send_mtx);
+    }
+}
+
+static bool match_user(const client_slot_t *s, const void *key)
+{
+    return strcmp(s->user, (const char *)key) == 0;
+}
+
+static bool match_following(const client_slot_t *s, const void *key)
+{
+    return s->following_job != 0 && s->following_job == *(const uint32_t *)key;
+}
+
 void client_handler_notify_event(const char *user, const char *text)
 {
-    /* TODO:
-     *  May be called with job_table_lock held (sched_hooks.h): touch only the
-     *  registry and sockets.
-     *
-     *  1. Build the line once: char line[512];
-     *       n = snprintf(line, sizeof line, "[Event] %s", text);
-     *     (PDF lines: "[Event] Job 2 RUNNING on Worker 1001.",
-     *      "[Event] WARNING: Worker 1001 DEAD." — Member 3 / worker_handler
-     *      pass the text WITHOUT the "[Event] " prefix.)
-     *
-     *  2. For each slot i:
-     *       lock(g_reg_lock);
-     *       match = g_clients[i].in_use && strcmp(g_clients[i].user, user) == 0;
-     *       if (match) lock(g_clients[i].send_mtx);      // registry -> send order
-     *       unlock(g_reg_lock);                           // no I/O under the registry lock
-     *       if (match) {
-     *           if (g_clients[i].fd >= 0) net_send_msg(fd, MSG_EVENT, line, n);
-     *           unlock(g_clients[i].send_mtx);
-     *       }
-     *     (Lock + unlock the registry per slot, so a slow client never holds
-     *      it for long. A send failure is ignored here: that client's own
-     *      thread notices the dead socket and cleans up.)
-     *
-     *  3. Also log it? Member 3 / worker_handler already log the state change;
-     *     no extra log line needed.
-     */
-    (void)user; (void)text;
+    /* May be called with job_table_lock held (sched_hooks.h): touches only
+     * the registry and sockets. */
+    if (!user || !text)
+        return;
+
+    /* Callers should pass the text WITHOUT the prefix ("Job 2 RUNNING on Worker 1001."),
+     * but if one already starts with "[Event]", send it as-is: never "[Event] [Event] ...". */
+    char line[512];
+    int n = strncmp(text, "[Event]", 7) == 0
+            ? snprintf(line, sizeof line, "%s", text)
+            : snprintf(line, sizeof line, "[Event] %s", text);
+    if (n < 0)
+        return;
+    if ((size_t)n >= sizeof line)
+        n = (int)sizeof line - 1;                /* truncated */
+
+    fan_out(match_user, user, MSG_EVENT, line, (uint32_t)n);
+    /* No extra log: Member 3 / worker_handler already log the state change. */
 }
 
 void client_handler_send_log_chunk(uint32_t job_id, const void *data, uint32_t len)
 {
-    /* TODO (Section 6): same loop as notify_event, matching
-     *   in_use && following_job == job_id, sending MSG_LOG_CHUNK(data, len). */
-    (void)job_id; (void)data; (void)len;
+    /* Section 6: every client following job_id with `logs <id> -f`. */
+    if (job_id == 0 || !data || len == 0)
+        return;
+    fan_out(match_following, &job_id, MSG_LOG_CHUNK, data, len);
 }
