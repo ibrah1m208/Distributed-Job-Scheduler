@@ -3,8 +3,11 @@
  * Build + run:  make test
  */
 #include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "common/proto.h"
 #include "scheduler/job_queue.h"
@@ -277,48 +280,57 @@ static void test_step3_job_table_ops(void)
     assert(job_table_submit(&sp, "lordz", &overflow_id, &st, err, sizeof err) == ERR_QUEUE_FULL);
     assert(job_queue_count() == JOB_QUEUE_CAPACITY);
 
-    job_table_shutdown();
     job_queue_shutdown();
+    job_table_shutdown();
     printf("[PASS] test_step3_job_table_ops\n");
 }
 
 /* ------------------------------------------------------------ Step 4: sched_policy */
-static worker_view_t s4_workers[4];
-static size_t        s4_nw = 0;
-static uint32_t      s4_dispatched_jobs[16];
-static uint32_t      s4_dispatched_workers[16];
-static size_t        s4_dispatch_count = 0;
-static int           s4_dispatch_rc = 0;
+static pthread_mutex_t s4_mtx = PTHREAD_MUTEX_INITIALIZER;
+static worker_view_t   s4_workers[4];
+static size_t          s4_nw = 0;
+static uint32_t        s4_dispatched_jobs[16];
+static uint32_t        s4_dispatched_workers[16];
+static atomic_size_t   s4_dispatch_count = 0;
+static atomic_int      s4_dispatch_rc = 0;
 
 static size_t s4_snapshot(worker_view_t *out, size_t max)
 {
+    pthread_mutex_lock(&s4_mtx);
     size_t n = s4_nw < max ? s4_nw : max;
     for (size_t i = 0; i < n; i++)
         out[i] = s4_workers[i];
+    pthread_mutex_unlock(&s4_mtx);
     return n;
 }
 
 static int s4_reserve(uint32_t wid, uint32_t cores, uint32_t ram_mb, uint32_t gpus)
 {
+    pthread_mutex_lock(&s4_mtx);
     for (size_t i = 0; i < s4_nw; i++) {
         if (s4_workers[i].id != wid)
             continue;
         if (s4_workers[i].state != WORKER_ALIVE ||
             s4_workers[i].free_cores < cores ||
             s4_workers[i].free_ram_mb < ram_mb ||
-            s4_workers[i].free_gpus < gpus)
+            s4_workers[i].free_gpus < gpus) {
+            pthread_mutex_unlock(&s4_mtx);
             return -1;
+        }
         s4_workers[i].free_cores  -= cores;
         s4_workers[i].free_ram_mb -= ram_mb;
         s4_workers[i].free_gpus   -= gpus;
         s4_workers[i].running_jobs++;
+        pthread_mutex_unlock(&s4_mtx);
         return 0;
     }
+    pthread_mutex_unlock(&s4_mtx);
     return -1;
 }
 
 static void s4_release(uint32_t wid, uint32_t cores, uint32_t ram_mb, uint32_t gpus)
 {
+    pthread_mutex_lock(&s4_mtx);
     for (size_t i = 0; i < s4_nw; i++) {
         if (s4_workers[i].id != wid)
             continue;
@@ -327,8 +339,10 @@ static void s4_release(uint32_t wid, uint32_t cores, uint32_t ram_mb, uint32_t g
         s4_workers[i].free_gpus   += gpus;
         if (s4_workers[i].running_jobs > 0)
             s4_workers[i].running_jobs--;
+        pthread_mutex_unlock(&s4_mtx);
         return;
     }
+    pthread_mutex_unlock(&s4_mtx);
 }
 
 static int s4_dispatch(uint32_t wid, const job_t *job,
@@ -336,12 +350,14 @@ static int s4_dispatch(uint32_t wid, const job_t *job,
                        bool send_full_binary)
 {
     (void)cp_data; (void)cp_len; (void)cp_seq; (void)send_full_binary;
-    if (s4_dispatch_rc != 0)
-        return s4_dispatch_rc;
-    if (s4_dispatch_count < 16) {
-        s4_dispatched_jobs[s4_dispatch_count]    = job->id;
-        s4_dispatched_workers[s4_dispatch_count] = wid;
-        s4_dispatch_count++;
+    if (atomic_load(&s4_dispatch_rc) != 0)
+        return atomic_load(&s4_dispatch_rc);
+    size_t idx = atomic_fetch_add(&s4_dispatch_count, 1);
+    if (idx < 16) {
+        pthread_mutex_lock(&s4_mtx);
+        s4_dispatched_jobs[idx]    = job->id;
+        s4_dispatched_workers[idx] = wid;
+        pthread_mutex_unlock(&s4_mtx);
     }
     return 0;
 }
@@ -447,8 +463,8 @@ static void test_step4_sched_policy(void)
     job_status_t status;
     CHECK(job_table_get_status(id1, &status) == ERR_NONE && status.state == JOB_QUEUED);
 
-    job_table_shutdown();
     job_queue_shutdown();
+    job_table_shutdown();
 }
 
 /* ------------------------------------------------------------ Step 5: load_balance */
@@ -543,8 +559,108 @@ static void test_step5_load_balance(void)
     CHECK(s4_dispatch_count == 1);
     CHECK(s4_dispatched_jobs[0] == jid && s4_dispatched_workers[0] == 1002);
 
-    job_table_shutdown();
     job_queue_shutdown();
+    job_table_shutdown();
+}
+
+/* ------------------------------------------------------------ Step 6: ticker */
+static void test_step6_ticker(void)
+{
+    printf("test_step6_ticker\n");
+
+    sched_hooks_t h;
+    memset(&h, 0, sizeof h);
+    h.snapshot_workers  = s4_snapshot;
+    h.reserve_resources = s4_reserve;
+    h.release_resources = s4_release;
+    h.dispatch          = s4_dispatch;
+
+    char err[REASON_MAX_LEN];
+    job_state_t st;
+    uint32_t id = 0;
+    job_spec_t sp = make_spec3("ls", 1, 2);
+
+    /* 1. kick() before start() doesn't crash */
+    sched_policy_kick();
+
+    /* 2. Kick latency: dispatch within ~300 ms */
+    pthread_mutex_lock(&s4_mtx);
+    s4_nw = 1;
+    s4_workers[0] = make_worker(1001, WORKER_ALIVE, 4, 1024, 0);
+    pthread_mutex_unlock(&s4_mtx);
+    atomic_store(&s4_dispatch_count, 0);
+    atomic_store(&s4_dispatch_rc, 0);
+
+    CHECK(sched_policy_init(ALGO_FIFO, &h) == 0);
+    CHECK(sched_policy_start() == 0);
+    /* 5a. start() twice returns 0 both times */
+    CHECK(sched_policy_start() == 0);
+
+    CHECK(job_table_submit(&sp, "lordz", &id, &st, err, sizeof err) == ERR_NONE);
+    sched_policy_kick();
+
+    int waited_ms = 0;
+    while (atomic_load(&s4_dispatch_count) < 1 && waited_ms < 300) {
+        usleep(10000);
+        waited_ms += 10;
+    }
+    CHECK(atomic_load(&s4_dispatch_count) == 1);
+
+    /* 3. Periodic pass with no kick: add worker after job is queued, dispatch within 1.5 s */
+    pthread_mutex_lock(&s4_mtx);
+    s4_nw = 0;
+    pthread_mutex_unlock(&s4_mtx);
+    atomic_store(&s4_dispatch_count, 0);
+
+    CHECK(job_table_submit(&sp, "kaush", &id, &st, err, sizeof err) == ERR_NONE);
+    usleep(50000);
+    pthread_mutex_lock(&s4_mtx);
+    s4_nw = 1;
+    s4_workers[0] = make_worker(1001, WORKER_ALIVE, 4, 1024, 0);
+    pthread_mutex_unlock(&s4_mtx);
+
+    waited_ms = 0;
+    while (atomic_load(&s4_dispatch_count) < 1 && waited_ms < 1500) {
+        usleep(20000);
+        waited_ms += 20;
+    }
+    CHECK(atomic_load(&s4_dispatch_count) == 1);
+
+    /* 4. Coalescing: 100 kicks in a loop -> no crash, dispatched once */
+    atomic_store(&s4_dispatch_count, 0);
+    CHECK(job_table_submit(&sp, "mdot", &id, &st, err, sizeof err) == ERR_NONE);
+    for (int i = 0; i < 100; i++)
+        sched_policy_kick();
+
+    waited_ms = 0;
+    while (atomic_load(&s4_dispatch_count) < 1 && waited_ms < 300) {
+        usleep(10000);
+        waited_ms += 10;
+    }
+    usleep(30000);
+    CHECK(atomic_load(&s4_dispatch_count) == 1);
+
+    /* 5b. stop() joins cleanly and returns promptly (< 500 ms) */
+    struct timespec t0, t1;
+    job_now(&t0);
+    sched_policy_stop();
+    job_now(&t1);
+    CHECK(job_elapsed_sec(&t0, &t1) < 0.5);
+
+    /* 6. Start, stop, re-init, start again works */
+    atomic_store(&s4_dispatch_count, 0);
+    CHECK(sched_policy_init(ALGO_FIFO, &h) == 0);
+    CHECK(sched_policy_start() == 0);
+    CHECK(job_table_submit(&sp, "lordz", &id, &st, err, sizeof err) == ERR_NONE);
+    sched_policy_kick();
+
+    waited_ms = 0;
+    while (atomic_load(&s4_dispatch_count) < 1 && waited_ms < 300) {
+        usleep(10000);
+        waited_ms += 10;
+    }
+    CHECK(atomic_load(&s4_dispatch_count) == 1);
+    sched_policy_stop();
 }
 
 /* TODO Step 8: quota boundary (exactly 50% is NOT over) */
@@ -557,6 +673,7 @@ int main(void)
     test_step3_job_table_ops();
     test_step4_sched_policy();
     test_step5_load_balance();
+    test_step6_ticker();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

@@ -9,6 +9,8 @@
  */
 #include "scheduler/sched_policy.h"
 
+#include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -60,15 +62,86 @@ int sched_policy_init(sched_algo_t algo, const sched_hooks_t *hooks)
 {
     g_algo = algo;
     sched_set_hooks(hooks);
-    if (job_table_init() < 0 || job_queue_init() < 0 || cron_init() < 0 ||
+    if (job_queue_init() < 0 || job_table_init() < 0 || cron_init() < 0 ||
         cache_map_init() < 0 || checkpoint_store_init() < 0)
         return -1;
     return 0;
 }
 
-int  sched_policy_start(void) { return 0; }   /* TODO Step 6: pthread_create ticker */
-void sched_policy_stop(void)  { }             /* TODO Step 6: join + shutdown subsystems */
-void sched_policy_kick(void)  { }             /* TODO Step 6: pthread_cond_signal */
+#define TICK_PERIOD_SEC 1
+
+static pthread_t       g_ticker;
+static pthread_mutex_t g_tick_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_tick_cv  = PTHREAD_COND_INITIALIZER;
+static bool            g_kick, g_stop, g_started;
+
+static void *ticker_main(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&g_tick_mtx);
+    while (!g_stop) {
+        if (!g_kick) {
+            struct timespec dl;
+            clock_gettime(CLOCK_REALTIME, &dl);   /* macOS has no condattr_setclock */
+            dl.tv_sec += TICK_PERIOD_SEC;
+            pthread_cond_timedwait(&g_tick_cv, &g_tick_mtx, &dl);
+        }
+        g_kick = false;
+        if (g_stop)
+            break;
+
+        pthread_mutex_unlock(&g_tick_mtx);        /* never hold g_tick_mtx during a pass */
+        cron_tick();
+        sched_policy_tick();
+        pthread_mutex_lock(&g_tick_mtx);
+    }
+    pthread_mutex_unlock(&g_tick_mtx);
+    return NULL;
+}
+
+int sched_policy_start(void)
+{
+    if (g_started)
+        return 0;
+
+    pthread_mutex_lock(&g_tick_mtx);
+    g_stop = false;
+    g_kick = false;
+    pthread_mutex_unlock(&g_tick_mtx);
+
+    if (pthread_create(&g_ticker, NULL, ticker_main, NULL) != 0)
+        return -1;
+
+    g_started = true;
+    return 0;
+}
+
+void sched_policy_kick(void)
+{
+    pthread_mutex_lock(&g_tick_mtx);
+    g_kick = true;
+    pthread_cond_signal(&g_tick_cv);
+    pthread_mutex_unlock(&g_tick_mtx);
+}
+
+void sched_policy_stop(void)
+{
+    if (g_started) {
+        pthread_mutex_lock(&g_tick_mtx);
+        g_stop = true;
+        pthread_cond_signal(&g_tick_cv);
+        pthread_mutex_unlock(&g_tick_mtx);
+
+        pthread_join(g_ticker, NULL);
+        g_started = false;
+    }
+
+    checkpoint_store_shutdown();
+    cache_map_shutdown();
+    cron_shutdown();
+    job_queue_shutdown();
+    job_table_shutdown();
+}
 
 /* ---------------------------------------------------------------- aging & sorting */
 
