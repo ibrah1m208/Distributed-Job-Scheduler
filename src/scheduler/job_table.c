@@ -3,19 +3,28 @@
  *
  * Step 1 (done): storage - hash table (chained via job->table_next), id counter starting at 1,
  *                create / find / exists / foreach / group lookup, timing bookkeeping in job_set_state.
- * TODO Step 3 : job_set_state notifications, rescue, cancel, status snapshot, worker-event handlers
- * TODO Step 7 : submit with dependencies / cron
+ * Step 3 (done): job_set_state notifications, submit, status snapshot, cancel, rescue,
+ *                and worker-event handlers (finished / stopped / stats / telemetry).
+ * TODO Step 7  : submit with dependencies / cron, terminal dependency triggers.
+ * TODO Step 9  : release preemption holds when a prio-1 job starts or terminates.
+ * TODO Step 11 : job_table_on_need_binary() cache_map_remove + re-dispatch.
+ * TODO Step 12 : checkpoint_store_get_info() in job_table_get_status().
  *
  * Jobs are heap-allocated, kept after they finish (so `status` works on history), and freed only
  * in job_table_init()/job_table_shutdown().
  */
 #include "scheduler/job_table.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "common/log.h"
 #include "common/proto.h"
+#include "common/sha1.h"
+#include "scheduler/job_queue.h"
 #include "scheduler/sched_hooks.h"
 
 #define JOB_BUCKETS 256
@@ -80,7 +89,7 @@ job_t *job_table_create(const job_spec_t *spec, const char *user)
         return NULL;
 
     j->id = g_next_id++;
-    strncpy(j->user, user, USERNAME_MAX_LEN);       /* calloc'd: always NUL-terminated */
+    snprintf(j->user, sizeof j->user, "%s", user);
     j->spec  = *spec;
     j->state = JOB_QUEUED;                          /* initial, not logged; caller may switch to WAITING */
     job_now(&j->submit_time);
@@ -159,61 +168,330 @@ void job_set_state(job_t *job, job_state_t new_state, const char *reason)
     else if (job_state_is_terminal(new_state))
         job_now(&job->finish_time);
 
-    log_line("SCHEDULER", "Job %u %s -> %s (%s)", job->id,
+    log_line("SCHEDULER", "Job %u %s -> %s (%s)", (unsigned)job->id,
              job_state_str(old), job_state_str(new_state), reason ? reason : "");
-    /* TODO Step 3: sched_notify(job->user, "[Event] ..."), dependencies / preempt-hold hooks */
+
+    /* client_handler_notify_event() prepends "[Event] " automatically. */
+    switch (new_state) {
+    case JOB_RUNNING:
+        if (job->attempts > 0)
+            sched_notify(job->user, "Job %u (attempt %u) RUNNING on Worker %u.",
+                         (unsigned)job->id, (unsigned)(job->attempts + 1),
+                         (unsigned)job->assigned_worker_id);
+        else
+            sched_notify(job->user, "Job %u RUNNING on Worker %u.",
+                         (unsigned)job->id, (unsigned)job->assigned_worker_id);
+        break;
+    case JOB_COMPLETED:
+        sched_notify(job->user, "Job %u COMPLETED successfully.", (unsigned)job->id);
+        break;
+    case JOB_FAILED:
+        sched_notify(job->user, "Job %u FAILED. Reason: %s",
+                     (unsigned)job->id, reason && reason[0] ? reason : "unknown");
+        break;
+    case JOB_FAILED_PERMANENT:
+        sched_notify(job->user, "Job %u FAILED_PERMANENT (exceeded %u attempts).",
+                     (unsigned)job->id, (unsigned)JOB_MAX_ATTEMPTS);
+        break;
+    case JOB_CANCELLED:
+        sched_notify(job->user, "Job %u %s -> CANCELLED (%s).",
+                     (unsigned)job->id, job_state_str(old),
+                     reason && reason[0] ? reason : "cancelled");
+        break;
+    case JOB_QUEUED:
+        if (old == JOB_LOST)
+            sched_notify(job->user, "Job %u (attempt %u) moved back to QUEUED.",
+                         (unsigned)job->id, (unsigned)job->attempts);
+        break;
+    default:
+        break;
+    }
+
+    /* TODO Step 7: if (job_state_is_terminal(new_state)) dependencies_on_job_terminal(job->id, new_state); */
+    /* TODO Step 9: if (new_state == JOB_RUNNING || job_state_is_terminal(new_state)) preempt_release_holds(job->id); */
 }
 
-/* ---------------------------------------------------------------- still stubs */
+/* ---------------------------------------------------------------- client entry points (Step 3) */
+
+static void set_err(char *buf, size_t len, const char *msg)
+{
+    if (buf && len > 0)
+        snprintf(buf, len, "%s", msg ? msg : "");
+}
 
 proto_err_t job_table_submit(const job_spec_t *spec, const char *user,
                              uint32_t *job_id_out, job_state_t *state_out,
                              char *err_msg, size_t err_len)
 {
-    (void)spec; (void)user;            /* TODO Step 3 / 7 / 10 */
     if (job_id_out) *job_id_out = 0;
     if (state_out)  *state_out  = JOB_QUEUED;
-    if (err_msg && err_len) strncpy(err_msg, "not implemented", err_len - 1);
-    return ERR_BAD_REQUEST;
+    set_err(err_msg, err_len, "");
+
+    if (!spec || !user || !user[0]) {
+        set_err(err_msg, err_len, "invalid submit arguments");
+        return ERR_BAD_REQUEST;
+    }
+    if (spec->binary_path[0] == '\0' || spec->cores == 0 || spec->ram_mb == 0 ||
+        spec->time_sec == 0 || spec->prio < 1 || spec->prio > JOB_PRIO_MAX) {
+        set_err(err_msg, err_len, "invalid job resource or priority parameters");
+        return ERR_BAD_REQUEST;
+    }
+
+    /* Inspect binary outside the table lock: readable regular file -> hash + transfer;
+     * otherwise treat as a bare PATH command (e.g. "ls") with no transfer. */
+    bool     is_path_cmd = true;
+    uint64_t binary_size = 0;
+    char     binary_sha1[SHA1_HEX_LEN];
+    binary_sha1[0] = '\0';
+
+    struct stat st;
+    if (stat(spec->binary_path, &st) == 0 && S_ISREG(st.st_mode) &&
+        access(spec->binary_path, R_OK) == 0) {
+        if (sha1_file(spec->binary_path, binary_sha1) == 0) {
+            is_path_cmd = false;
+            binary_size = (uint64_t)st.st_size;
+        }
+    }
+
+    pthread_mutex_lock(&g_table_lock);
+
+    /* Check capacity BEFORE creating the job so QUEUE_FULL does not burn an id or leak a row. */
+    if (job_queue_count() >= JOB_QUEUE_CAPACITY) {
+        pthread_mutex_unlock(&g_table_lock);
+        set_err(err_msg, err_len, "Queue is full");
+        return ERR_QUEUE_FULL;
+    }
+
+    job_t *j = job_table_create(spec, user);
+    if (!j) {
+        pthread_mutex_unlock(&g_table_lock);
+        set_err(err_msg, err_len, "out of memory");
+        return ERR_BAD_REQUEST;
+    }
+
+    j->is_path_cmd = is_path_cmd;
+    j->binary_size = binary_size;
+    snprintf(j->binary_sha1, sizeof j->binary_sha1, "%s", binary_sha1);
+
+    proto_err_t rc = job_queue_push(j);
+    if (rc != ERR_NONE) {
+        j->state = JOB_FAILED;
+        pthread_mutex_unlock(&g_table_lock);
+        set_err(err_msg, err_len, rc == ERR_QUEUE_FULL ? "Queue is full" : "failed to enqueue job");
+        return rc;
+    }
+
+    if (job_id_out) *job_id_out = j->id;
+    if (state_out)  *state_out  = j->state;
+
+    pthread_mutex_unlock(&g_table_lock);
+    return ERR_NONE;
 }
 
 proto_err_t job_table_get_status(uint32_t job_id, job_status_t *out)
 {
-    (void)job_id;                      /* TODO Step 3 / 12 */
+    if (!out)
+        return ERR_BAD_REQUEST;
     memset(out, 0, sizeof *out);
-    return ERR_NO_SUCH_JOB;
+
+    pthread_mutex_lock(&g_table_lock);
+    job_t *j = job_table_find(job_id);
+    if (!j) {
+        pthread_mutex_unlock(&g_table_lock);
+        return ERR_NO_SUCH_JOB;
+    }
+
+    out->id                 = j->id;
+    snprintf(out->user, sizeof out->user, "%s", j->user);
+    out->state              = j->state;
+    out->assigned_worker_id = j->assigned_worker_id;
+    out->attempts           = j->attempts;
+    out->exit_code          = j->exit_code;
+    out->term_signal        = j->term_signal;
+    snprintf(out->fail_reason, sizeof out->fail_reason, "%s", j->fail_reason);
+    out->ram_limit_mb       = j->spec.ram_mb;
+    out->current_ram_mb     = j->current_ram_mb;
+    out->peak_ram_mb        = j->peak_ram_mb;
+    out->cpu_time_sec       = j->cpu_time_sec;
+    out->page_faults        = j->page_faults;
+    out->group_id           = j->spec.group_id;
+    out->remaining_deps     = j->remaining_deps;
+    out->cron_template_id   = j->cron_template_id;
+    out->has_checkpoint     = false;            /* TODO Step 12: checkpoint_store_get_info */
+
+    pthread_mutex_unlock(&g_table_lock);
+    return ERR_NONE;
 }
 
 proto_err_t job_table_cancel(uint32_t job_id, const char *requested_by)
 {
-    (void)job_id; (void)requested_by;  /* TODO Step 3 */
-    return ERR_NO_SUCH_JOB;
+    pthread_mutex_lock(&g_table_lock);
+    job_t *j = job_table_find(job_id);
+    if (!j) {
+        pthread_mutex_unlock(&g_table_lock);
+        return ERR_NO_SUCH_JOB;
+    }
+
+    if (requested_by && strcmp(j->user, requested_by) != 0) {
+        pthread_mutex_unlock(&g_table_lock);
+        return ERR_NOT_OWNER;
+    }
+
+    if (job_state_is_terminal(j->state)) {
+        pthread_mutex_unlock(&g_table_lock);
+        return ERR_BAD_REQUEST;
+    }
+
+    const char *who = requested_by ? requested_by : "system";
+    char reason[REASON_MAX_LEN];
+
+    if (j->state == JOB_QUEUED) {
+        job_queue_remove(job_id);
+        snprintf(reason, sizeof reason, "requested by %s", who);
+        job_set_state(j, JOB_CANCELLED, reason);
+    } else if (j->state == JOB_WAITING) {
+        snprintf(reason, sizeof reason, "requested by %s", who);
+        job_set_state(j, JOB_CANCELLED, reason);
+    } else if (j->state == JOB_RUNNING) {
+        const sched_hooks_t *h = sched_hooks();
+        uint32_t wid = j->assigned_worker_id;
+
+        if (wid != JOB_NO_WORKER) {
+            /* Reason must NOT start with "preempt" so worker_handler sends MSG_JOB_KILL. */
+            if (h->kill_worker_job)
+                h->kill_worker_job(wid, job_id, "cancelled by user");
+            if (h->release_resources)
+                h->release_resources(wid, j->spec.cores, j->spec.ram_mb, j->spec.gpus);
+        }
+        j->assigned_worker_id = JOB_NO_WORKER;
+        snprintf(reason, sizeof reason, "kill sent, requested by %s", who);
+        job_set_state(j, JOB_CANCELLED, reason);
+    } else {
+        pthread_mutex_unlock(&g_table_lock);
+        return ERR_BAD_REQUEST;
+    }
+
+    pthread_mutex_unlock(&g_table_lock);
+    return ERR_NONE;
 }
+
+/* ---------------------------------------------------------------- rescue (Section 4C) */
 
 void job_table_rescue(uint32_t dead_worker_id)
 {
-    (void)dead_worker_id;              /* TODO Step 3: RUNNING -> LOST -> QUEUED / FAILED_PERMANENT */
+    if (dead_worker_id == JOB_NO_WORKER)
+        return;
+
+    const sched_hooks_t *h = sched_hooks();
+
+    pthread_mutex_lock(&g_table_lock);
+    for (size_t b = 0; b < JOB_BUCKETS; b++) {
+        for (job_t *j = g_buckets[b]; j; j = j->table_next) {
+            if (j->state != JOB_RUNNING || j->assigned_worker_id != dead_worker_id)
+                continue;
+
+            if (h->release_resources)
+                h->release_resources(dead_worker_id, j->spec.cores, j->spec.ram_mb, j->spec.gpus);
+            j->assigned_worker_id = JOB_NO_WORKER;
+
+            job_set_state(j, JOB_LOST, "worker died");
+            j->attempts++;
+
+            if (j->attempts >= JOB_MAX_ATTEMPTS) {
+                snprintf(j->fail_reason, sizeof j->fail_reason,
+                         "exceeded %u retry attempts", (unsigned)JOB_MAX_ATTEMPTS);
+                job_set_state(j, JOB_FAILED_PERMANENT, j->fail_reason);
+            } else {
+                job_set_state(j, JOB_QUEUED, "rescued from dead worker");
+                job_queue_push_force(j);        /* bypasses JOB_QUEUE_CAPACITY */
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_table_lock);
 }
+
+/* ---------------------------------------------------------------- worker events (Step 3) */
 
 void job_table_on_finished(uint32_t job_id, int32_t exit_code, int32_t term_signal, const char *reason)
 {
-    (void)job_id; (void)exit_code; (void)term_signal; (void)reason;   /* TODO Step 3 */
+    const sched_hooks_t *h = sched_hooks();
+
+    pthread_mutex_lock(&g_table_lock);
+    job_t *j = job_table_find(job_id);
+    if (!j || j->state != JOB_RUNNING) {        /* ignore stale message after cancel/rescue */
+        pthread_mutex_unlock(&g_table_lock);
+        return;
+    }
+
+    uint32_t wid = j->assigned_worker_id;
+    if (wid != JOB_NO_WORKER && h->release_resources)
+        h->release_resources(wid, j->spec.cores, j->spec.ram_mb, j->spec.gpus);
+    j->assigned_worker_id = JOB_NO_WORKER;
+
+    j->exit_code   = exit_code;
+    j->term_signal = term_signal;
+    if (reason && reason[0])
+        snprintf(j->fail_reason, sizeof j->fail_reason, "%s", reason);
+
+    if (exit_code == 0 && term_signal == 0) {
+        job_set_state(j, JOB_COMPLETED, "exited 0");
+    } else {
+        job_set_state(j, JOB_FAILED, j->fail_reason[0] ? j->fail_reason : "job failed");
+    }
+    pthread_mutex_unlock(&g_table_lock);
 }
 
 void job_table_on_stopped(uint32_t job_id, uint32_t kind, const char *reason)
 {
-    (void)job_id; (void)kind; (void)reason;   /* TODO: STOP_PREEMPTED / MIGRATED / REJECTED -> requeue, no attempt */
+    const sched_hooks_t *h = sched_hooks();
+
+    pthread_mutex_lock(&g_table_lock);
+    job_t *j = job_table_find(job_id);
+    if (!j || j->state != JOB_RUNNING) {        /* cancel already transitioned & released */
+        pthread_mutex_unlock(&g_table_lock);
+        return;
+    }
+
+    uint32_t wid = j->assigned_worker_id;
+    if (wid != JOB_NO_WORKER && h->release_resources)
+        h->release_resources(wid, j->spec.cores, j->spec.ram_mb, j->spec.gpus);
+    j->assigned_worker_id = JOB_NO_WORKER;
+
+    if (kind == STOP_CANCELLED) {
+        job_set_state(j, JOB_CANCELLED, reason && reason[0] ? reason : "stopped");
+    } else {
+        /* STOP_PREEMPTED, STOP_MIGRATED, STOP_REJECTED: re-queue WITHOUT consuming an attempt. */
+        const char *why = (reason && reason[0]) ? reason : "requeued";
+        job_set_state(j, JOB_QUEUED, why);
+        job_queue_push_force(j);
+    }
+    pthread_mutex_unlock(&g_table_lock);
 }
 
 void job_table_on_stats(uint32_t job_id, uint64_t peak_rss_kb, uint64_t cpu_ms, uint64_t page_faults)
 {
-    (void)job_id; (void)peak_rss_kb; (void)cpu_ms; (void)page_faults;
+    pthread_mutex_lock(&g_table_lock);
+    job_t *j = job_table_find(job_id);
+    if (j) {
+        j->peak_ram_mb  = (uint32_t)(peak_rss_kb / 1024);
+        j->cpu_time_sec = (double)cpu_ms / 1000.0;
+        j->page_faults  = page_faults;
+    }
+    pthread_mutex_unlock(&g_table_lock);
 }
 
 void job_table_on_telemetry(uint32_t job_id, uint64_t rss_kb, uint64_t peak_rss_kb,
                             uint64_t page_faults, uint64_t cpu_ms)
 {
-    (void)job_id; (void)rss_kb; (void)peak_rss_kb; (void)page_faults; (void)cpu_ms;
+    pthread_mutex_lock(&g_table_lock);
+    job_t *j = job_table_find(job_id);
+    if (j) {
+        j->current_ram_mb = (uint32_t)(rss_kb / 1024);
+        j->peak_ram_mb    = (uint32_t)(peak_rss_kb / 1024);
+        j->page_faults    = page_faults;
+        j->cpu_time_sec   = (double)cpu_ms / 1000.0;
+    }
+    pthread_mutex_unlock(&g_table_lock);
 }
 
 void job_table_on_need_binary(uint32_t job_id, uint32_t worker_id, const char *sha1)

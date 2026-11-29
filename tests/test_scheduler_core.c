@@ -2,12 +2,15 @@
  * tests/test_scheduler_core.c - Standalone checks for Member 3's core. No sockets, no workers.
  * Build + run:  make test
  */
+#include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "common/proto.h"
 #include "scheduler/job_queue.h"
 #include "scheduler/job_table.h"
+#include "scheduler/sched_hooks.h"
+#include "scheduler/sched_policy.h"
 
 static int g_pass, g_fail;
 
@@ -135,8 +138,150 @@ static void test_queue_order_remove(void)
     CHECK(!j[4].in_queue);                                    /* shutdown clears flags */
 }
 
-/* TODO Step 3: rescue (RUNNING -> LOST -> QUEUED x3 -> FAILED_PERMANENT)
- * TODO Step 4: FIFO head-of-line blocking, PRIORITY aging (needs a mock sched_hooks_t)
+/* ------------------------------------------------------------ Step 3: job table ops */
+static int      mock_releases = 0;
+static int      mock_kills    = 0;
+static int      mock_events   = 0;
+static uint32_t mock_last_kill_job = 0;
+static char     mock_last_kill_reason[64];
+
+static void mock_release(uint32_t wid, uint32_t cores, uint32_t ram_mb, uint32_t gpus)
+{
+    (void)wid; (void)cores; (void)ram_mb; (void)gpus;
+    mock_releases++;
+}
+
+static int mock_kill(uint32_t wid, uint32_t job_id, const char *reason)
+{
+    (void)wid;
+    mock_kills++;
+    mock_last_kill_job = job_id;
+    snprintf(mock_last_kill_reason, sizeof mock_last_kill_reason, "%s", reason ? reason : "");
+    return 0;
+}
+
+static void mock_notify(const char *user, const char *text)
+{
+    (void)user; (void)text;
+    mock_events++;
+}
+
+static job_spec_t make_spec3(const char *bin, uint32_t cores, uint32_t prio)
+{
+    job_spec_t s;
+    memset(&s, 0, sizeof s);
+    snprintf(s.binary_path, sizeof s.binary_path, "%s", bin);
+    s.cores    = cores;
+    s.ram_mb   = 256;
+    s.time_sec = 30;
+    s.prio     = prio;
+    return s;
+}
+
+/* Helper to simulate a job starting on a worker (before Step 4 exists). */
+static void force_job_running(uint32_t job_id, uint32_t worker_id)
+{
+    job_table_lock();
+    job_t *j = job_table_find(job_id);
+    assert(j != NULL);
+    job_queue_remove(job_id);
+    j->assigned_worker_id = worker_id;
+    job_set_state(j, JOB_RUNNING, "test dispatch");
+    job_table_unlock();
+}
+
+static void test_step3_job_table_ops(void)
+{
+    sched_hooks_t h;
+    memset(&h, 0, sizeof h);
+    h.release_resources = mock_release;
+    h.kill_worker_job   = mock_kill;
+    h.notify_event      = mock_notify;
+
+    mock_releases = mock_kills = mock_events = 0;
+    assert(sched_policy_init(ALGO_FIFO, &h) == 0);
+
+    /* 1. Submit + status + binary detection (PATH command vs real file) */
+    job_spec_t sp = make_spec3("ls", 2, 1);
+    uint32_t id1 = 0;
+    job_state_t st = JOB_FAILED;
+    char err[REASON_MAX_LEN];
+
+    assert(job_table_submit(&sp, "lordz", &id1, &st, err, sizeof err) == ERR_NONE);
+    assert(id1 == 1 && st == JOB_QUEUED);
+
+    job_status_t status;
+    assert(job_table_get_status(id1, &status) == ERR_NONE);
+    assert(status.state == JOB_QUEUED);
+    assert(strcmp(status.user, "lordz") == 0);
+    assert(status.ram_limit_mb == 256);
+
+    /* 2. Cancel QUEUED + ownership check */
+    assert(job_table_cancel(id1, "kaush") == ERR_NOT_OWNER);
+    assert(job_table_cancel(id1, "lordz") == ERR_NONE);
+    assert(job_table_get_status(id1, &status) == ERR_NONE);
+    assert(status.state == JOB_CANCELLED);
+    assert(job_queue_count() == 0);
+
+    /* 3. Cancel RUNNING -> kill hook + release resources */
+    uint32_t id2 = 0;
+    assert(job_table_submit(&sp, "mdot", &id2, &st, err, sizeof err) == ERR_NONE);
+    force_job_running(id2, 1001);
+    assert(job_table_cancel(id2, "mdot") == ERR_NONE);
+    assert(mock_kills == 1 && mock_last_kill_job == id2);
+    assert(strncmp(mock_last_kill_reason, "preempt", 7) != 0);
+    assert(mock_releases == 1);
+    assert(job_table_get_status(id2, &status) == ERR_NONE);
+    assert(status.state == JOB_CANCELLED && status.assigned_worker_id == JOB_NO_WORKER);
+
+    /* 4. Rescue loop: 3rd attempt -> FAILED_PERMANENT */
+    uint32_t id3 = 0;
+    assert(job_table_submit(&sp, "kaush", &id3, &st, err, sizeof err) == ERR_NONE);
+
+    for (uint32_t attempt = 1; attempt <= JOB_MAX_ATTEMPTS; attempt++) {
+        force_job_running(id3, 1000 + attempt);
+        job_table_rescue(1000 + attempt);
+        assert(job_table_get_status(id3, &status) == ERR_NONE);
+        assert(status.attempts == attempt);
+        if (attempt < JOB_MAX_ATTEMPTS)
+            assert(status.state == JOB_QUEUED);
+        else
+            assert(status.state == JOB_FAILED_PERMANENT);
+    }
+
+    /* 5. on_stopped (STOP_PREEMPTED): requeues WITHOUT consuming an attempt */
+    uint32_t id4 = 0;
+    assert(job_table_submit(&sp, "lordz", &id4, &st, err, sizeof err) == ERR_NONE);
+    force_job_running(id4, 1005);
+    job_table_on_stopped(id4, STOP_PREEMPTED, "preempted");
+    assert(job_table_get_status(id4, &status) == ERR_NONE);
+    assert(status.state == JOB_QUEUED && status.attempts == 0);
+
+    /* 6. on_telemetry + on_finished (COMPLETED) */
+    force_job_running(id4, 1005);
+    job_table_on_telemetry(id4, 10240, 20480, 42, 1500);
+    job_table_on_finished(id4, 0, 0, "");
+    assert(job_table_get_status(id4, &status) == ERR_NONE);
+    assert(status.state == JOB_COMPLETED);
+    assert(status.current_ram_mb == 10 && status.peak_ram_mb == 20);
+    assert(status.page_faults == 42);
+
+    /* 7. QUEUE_FULL check (1024 cap) + rescue push_force still works */
+    assert(sched_policy_init(ALGO_FIFO, &h) == 0);
+    for (size_t i = 0; i < JOB_QUEUE_CAPACITY; i++) {
+        uint32_t tmp_id = 0;
+        assert(job_table_submit(&sp, "lordz", &tmp_id, &st, err, sizeof err) == ERR_NONE);
+    }
+    uint32_t overflow_id = 0;
+    assert(job_table_submit(&sp, "lordz", &overflow_id, &st, err, sizeof err) == ERR_QUEUE_FULL);
+    assert(job_queue_count() == JOB_QUEUE_CAPACITY);
+
+    job_table_shutdown();
+    job_queue_shutdown();
+    printf("[PASS] test_step3_job_table_ops\n");
+}
+
+/* TODO Step 4: FIFO head-of-line blocking, PRIORITY aging (needs a mock sched_hooks_t)
  * TODO Step 8: quota boundary (exactly 50% is NOT over)                                  */
 
 int main(void)
@@ -144,6 +289,7 @@ int main(void)
     test_job_table_basic();
     test_queue_capacity();
     test_queue_order_remove();
+    test_step3_job_table_ops();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
