@@ -281,8 +281,176 @@ static void test_step3_job_table_ops(void)
     printf("[PASS] test_step3_job_table_ops\n");
 }
 
-/* TODO Step 4: FIFO head-of-line blocking, PRIORITY aging (needs a mock sched_hooks_t)
- * TODO Step 8: quota boundary (exactly 50% is NOT over)                                  */
+/* ------------------------------------------------------------ Step 4: sched_policy */
+static worker_view_t s4_workers[4];
+static size_t        s4_nw = 0;
+static uint32_t      s4_dispatched_jobs[16];
+static uint32_t      s4_dispatched_workers[16];
+static size_t        s4_dispatch_count = 0;
+static int           s4_dispatch_rc = 0;
+
+static size_t s4_snapshot(worker_view_t *out, size_t max)
+{
+    size_t n = s4_nw < max ? s4_nw : max;
+    for (size_t i = 0; i < n; i++)
+        out[i] = s4_workers[i];
+    return n;
+}
+
+static int s4_reserve(uint32_t wid, uint32_t cores, uint32_t ram_mb, uint32_t gpus)
+{
+    for (size_t i = 0; i < s4_nw; i++) {
+        if (s4_workers[i].id != wid)
+            continue;
+        if (s4_workers[i].state != WORKER_ALIVE ||
+            s4_workers[i].free_cores < cores ||
+            s4_workers[i].free_ram_mb < ram_mb ||
+            s4_workers[i].free_gpus < gpus)
+            return -1;
+        s4_workers[i].free_cores  -= cores;
+        s4_workers[i].free_ram_mb -= ram_mb;
+        s4_workers[i].free_gpus   -= gpus;
+        s4_workers[i].running_jobs++;
+        return 0;
+    }
+    return -1;
+}
+
+static void s4_release(uint32_t wid, uint32_t cores, uint32_t ram_mb, uint32_t gpus)
+{
+    for (size_t i = 0; i < s4_nw; i++) {
+        if (s4_workers[i].id != wid)
+            continue;
+        s4_workers[i].free_cores  += cores;
+        s4_workers[i].free_ram_mb += ram_mb;
+        s4_workers[i].free_gpus   += gpus;
+        if (s4_workers[i].running_jobs > 0)
+            s4_workers[i].running_jobs--;
+        return;
+    }
+}
+
+static int s4_dispatch(uint32_t wid, const job_t *job,
+                       const void *cp_data, size_t cp_len, uint32_t cp_seq,
+                       bool send_full_binary)
+{
+    (void)cp_data; (void)cp_len; (void)cp_seq; (void)send_full_binary;
+    if (s4_dispatch_rc != 0)
+        return s4_dispatch_rc;
+    if (s4_dispatch_count < 16) {
+        s4_dispatched_jobs[s4_dispatch_count]    = job->id;
+        s4_dispatched_workers[s4_dispatch_count] = wid;
+        s4_dispatch_count++;
+    }
+    return 0;
+}
+
+static worker_view_t make_worker(uint32_t id, worker_state_t st, uint32_t cores,
+                                 uint32_t ram_mb, uint32_t gpus)
+{
+    worker_view_t w;
+    memset(&w, 0, sizeof w);
+    w.id = id; w.state = st;
+    w.total_cores = w.free_cores = cores;
+    w.total_ram_mb = w.free_ram_mb = ram_mb;
+    w.total_gpus = w.free_gpus = gpus;
+    return w;
+}
+
+static void test_step4_sched_policy(void)
+{
+    printf("test_step4_sched_policy\n");
+
+    sched_hooks_t h;
+    memset(&h, 0, sizeof h);
+    h.snapshot_workers  = s4_snapshot;
+    h.reserve_resources = s4_reserve;
+    h.release_resources = s4_release;
+    h.dispatch          = s4_dispatch;
+
+    char err[REASON_MAX_LEN];
+    job_state_t st;
+    uint32_t id1 = 0, id2 = 0, id3 = 0;
+
+    /* 1. FIFO head-of-line blocking: 4-core head blocks 1-core job behind it on a 2-core worker */
+    s4_nw = 1;
+    s4_workers[0] = make_worker(1001, WORKER_ALIVE, 2, 1024, 0);
+    s4_dispatch_count = 0;
+    s4_dispatch_rc = 0;
+    CHECK(sched_policy_init(ALGO_FIFO, &h) == 0);
+
+    job_spec_t big   = make_spec3("ls", 4, 2);
+    job_spec_t small = make_spec3("ls", 1, 1);
+    CHECK(job_table_submit(&big,   "lordz", &id1, &st, err, sizeof err) == ERR_NONE);
+    CHECK(job_table_submit(&small, "kaush", &id2, &st, err, sizeof err) == ERR_NONE);
+    sched_policy_tick();
+    CHECK(s4_dispatch_count == 0);
+    CHECK(job_queue_count() == 2);
+
+    /* 2. PRIORITY does NOT head-of-line block + orders Prio 1 before Prio 3 */
+    s4_workers[0] = make_worker(1001, WORKER_ALIVE, 2, 1024, 0);
+    s4_dispatch_count = 0;
+    CHECK(sched_policy_init(ALGO_PRIORITY, &h) == 0);
+
+    job_spec_t p3 = make_spec3("ls", 1, 3);
+    job_spec_t p1 = make_spec3("ls", 1, 1);
+    CHECK(job_table_submit(&big, "lordz", &id1, &st, err, sizeof err) == ERR_NONE); /* doesn't fit */
+    CHECK(job_table_submit(&p3,  "mdot",  &id2, &st, err, sizeof err) == ERR_NONE);
+    CHECK(job_table_submit(&p1,  "kaush", &id3, &st, err, sizeof err) == ERR_NONE);
+    sched_policy_tick();
+    CHECK(s4_dispatch_count == 2);
+    CHECK(s4_dispatched_jobs[0] == id3);   /* Prio 1 dispatched before Prio 3 */
+    CHECK(s4_dispatched_jobs[1] == id2);
+    CHECK(job_queue_count() == 1);         /* big job still queued */
+
+    /* 3. PRIORITY aging: Prio 3 queued 20s -> effective Prio 1; base prio untouched */
+    s4_workers[0] = make_worker(1001, WORKER_ALIVE, 1, 1024, 0);
+    s4_dispatch_count = 0;
+    CHECK(sched_policy_init(ALGO_PRIORITY, &h) == 0);
+
+    job_spec_t p2 = make_spec3("ls", 1, 2);
+    CHECK(job_table_submit(&p3, "lordz", &id1, &st, err, sizeof err) == ERR_NONE);
+    CHECK(job_table_submit(&p2, "mdot",  &id2, &st, err, sizeof err) == ERR_NONE);
+
+    struct timespec now;
+    job_now(&now);
+    job_table_lock();
+    job_t *j1 = job_table_find(id1);
+    j1->queued_since.tv_sec -= 20;         /* 20s wait -> 3 - 2 = 1 */
+    CHECK(sched_effective_prio(j1, &now) == 1);
+    CHECK(j1->spec.prio == 3);             /* base priority never mutated */
+    j1->queued_since.tv_sec += 10;         /* 10s wait -> 3 - 1 = 2 */
+    CHECK(sched_effective_prio(j1, &now) == 2);
+    j1->queued_since.tv_sec -= 10;         /* back to 20s wait -> beats fresh Prio 2 */
+    job_table_unlock();
+
+    sched_policy_tick();
+    CHECK(s4_dispatch_count == 1 && s4_dispatched_jobs[0] == id1);
+
+    /* 4. SUSPECTED / DRAINING workers excluded; dispatch failure rolls back cleanly */
+    s4_nw = 2;
+    s4_workers[0] = make_worker(1001, WORKER_SUSPECTED, 4, 1024, 0);
+    s4_workers[1] = make_worker(1002, WORKER_DRAINING,  4, 1024, 0);
+    s4_dispatch_count = 0;
+    CHECK(sched_policy_init(ALGO_FIFO, &h) == 0);
+    CHECK(job_table_submit(&small, "lordz", &id1, &st, err, sizeof err) == ERR_NONE);
+    sched_policy_tick();
+    CHECK(s4_dispatch_count == 0);
+
+    s4_workers[0].state = WORKER_ALIVE;
+    s4_dispatch_rc = -1;                   /* simulate network failure during dispatch */
+    sched_policy_tick();
+    CHECK(s4_workers[0].free_cores == 4 && s4_workers[0].running_jobs == 0);
+    CHECK(job_queue_count() == 1);
+
+    job_status_t status;
+    CHECK(job_table_get_status(id1, &status) == ERR_NONE && status.state == JOB_QUEUED);
+
+    job_table_shutdown();
+    job_queue_shutdown();
+}
+
+/* TODO Step 8: quota boundary (exactly 50% is NOT over) */
 
 int main(void)
 {
@@ -290,6 +458,7 @@ int main(void)
     test_queue_capacity();
     test_queue_order_remove();
     test_step3_job_table_ops();
+    test_step4_sched_policy();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

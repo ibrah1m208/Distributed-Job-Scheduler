@@ -1,28 +1,41 @@
 /*
  * sched_policy.c - Scheduling pass + ticker thread + hooks storage.  (Member 3)
  *
- * TODO Step 4: sched_policy_tick() = order (FIFO / PRIORITY+aging) -> per job:
- *              hold check -> quota -> match -> choose -> dispatch -> (no match: preempt / FIFO stop)
- * TODO Step 6: ticker thread (1 s, or earlier on sched_policy_kick)
+ * Step 4 (done): sched_effective_prio() and sched_policy_tick() following the
+ *                exact "Order of Scheduling Decisions" (FIFO / PRIORITY + aging,
+ *                hold, quota, resource match, migration exclusion, load balance,
+ *                checkpoint + binary dispatch, rollback on dispatch failure).
+ * TODO Step 6  : ticker thread (1 s, or earlier on sched_policy_kick)
  */
 #include "scheduler/sched_policy.h"
 
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "common/log.h"
 #include "scheduler/cache_map.h"
 #include "scheduler/checkpoint_store.h"
 #include "scheduler/cron.h"
 #include "scheduler/job_queue.h"
 #include "scheduler/job_table.h"
+#include "scheduler/load_balance.h"
+#include "scheduler/preempt.h"
+#include "scheduler/quota.h"
+
+#define SCHED_MAX_WORKERS 64
 
 static sched_hooks_t g_hooks;                 /* zero-initialised: all members NULL */
 static sched_algo_t  g_algo = ALGO_FIFO;
 
 void sched_set_hooks(const sched_hooks_t *h)
 {
-    if (h) g_hooks = *h;
+    if (h)
+        g_hooks = *h;
+    else
+        memset(&g_hooks, 0, sizeof g_hooks);
 }
 
 const sched_hooks_t *sched_hooks(void)
@@ -32,7 +45,9 @@ const sched_hooks_t *sched_hooks(void)
 
 void sched_notify(const char *user, const char *fmt, ...)
 {
-    if (!g_hooks.notify_event) return;
+    if (!g_hooks.notify_event || !user || !fmt)
+        return;
+
     char buf[512];
     va_list ap;
     va_start(ap, fmt);
@@ -55,13 +70,250 @@ int  sched_policy_start(void) { return 0; }   /* TODO Step 6: pthread_create tic
 void sched_policy_stop(void)  { }             /* TODO Step 6: join + shutdown subsystems */
 void sched_policy_kick(void)  { }             /* TODO Step 6: pthread_cond_signal */
 
-void sched_policy_tick(void)
-{
-    (void)g_algo;                      /* TODO Step 4 */
-}
+/* ---------------------------------------------------------------- aging & sorting */
 
 uint32_t sched_effective_prio(const job_t *job, const struct timespec *now)
 {
-    (void)now;                         /* TODO Step 4: aging under ALGO_PRIORITY */
-    return job->spec.prio;
+    if (!job)
+        return JOB_PRIO_MAX;
+    if (g_algo != ALGO_PRIORITY || !now)
+        return job->spec.prio;
+
+    double wait_sec = job_elapsed_sec(&job->queued_since, now);
+    if (wait_sec < 0.0)
+        wait_sec = 0.0;
+
+    uint32_t boost = (uint32_t)(wait_sec / 10.0);
+    if (boost >= job->spec.prio || job->spec.prio - boost < 1u)
+        return 1u;
+    return job->spec.prio - boost;
+}
+
+typedef struct {
+    job_t   *job;
+    uint32_t eff_prio;
+} sched_entry_t;
+
+static int cmp_timespec(const struct timespec *a, const struct timespec *b)
+{
+    if (a->tv_sec != b->tv_sec)
+        return (a->tv_sec > b->tv_sec) - (a->tv_sec < b->tv_sec);
+    return (a->tv_nsec > b->tv_nsec) - (a->tv_nsec < b->tv_nsec);
+}
+
+static int cmp_fifo(const void *pa, const void *pb)
+{
+    const sched_entry_t *a = (const sched_entry_t *)pa;
+    const sched_entry_t *b = (const sched_entry_t *)pb;
+
+    int t = cmp_timespec(&a->job->submit_time, &b->job->submit_time);
+    if (t != 0)
+        return t;
+    return (a->job->id > b->job->id) - (a->job->id < b->job->id);
+}
+
+static int cmp_priority(const void *pa, const void *pb)
+{
+    const sched_entry_t *a = (const sched_entry_t *)pa;
+    const sched_entry_t *b = (const sched_entry_t *)pb;
+
+    if (a->eff_prio != b->eff_prio)
+        return (a->eff_prio > b->eff_prio) - (a->eff_prio < b->eff_prio);
+    return cmp_fifo(pa, pb);
+}
+
+/* ---------------------------------------------------------------- scheduling pass */
+
+static bool worker_fits(const worker_view_t *w, const job_t *j)
+{
+    return w->state == WORKER_ALIVE &&
+           w->free_cores  >= j->spec.cores &&
+           w->free_ram_mb >= j->spec.ram_mb &&
+           w->free_gpus   >= j->spec.gpus;
+}
+
+void sched_policy_tick(void)
+{
+    const sched_hooks_t *h = sched_hooks();
+    if (!h->snapshot_workers)
+        return;
+
+    job_table_lock();
+
+    /* 1. Snapshot all QUEUED jobs (capacity may exceed JOB_QUEUE_CAPACITY via push_force). */
+    size_t qcap = job_queue_count();
+    if (qcap == 0) {
+        job_table_unlock();
+        return;
+    }
+
+    job_t         **raw     = malloc(qcap * sizeof *raw);
+    sched_entry_t  *entries = malloc(qcap * sizeof *entries);
+    job_t         **ordered = malloc(qcap * sizeof *ordered);
+    if (!raw || !entries || !ordered) {
+        free(raw);
+        free(entries);
+        free(ordered);
+        job_table_unlock();
+        return;
+    }
+
+    size_t raw_n = 0;
+    job_queue_snapshot(raw, qcap, &raw_n);
+
+    /* 2. Filter to QUEUED only and compute effective priorities using one timestamp. */
+    struct timespec now;
+    job_now(&now);
+
+    size_t n = 0;
+    for (size_t i = 0; i < raw_n; i++) {
+        if (!raw[i] || raw[i]->state != JOB_QUEUED)
+            continue;
+        entries[n].job      = raw[i];
+        entries[n].eff_prio = sched_effective_prio(raw[i], &now);
+        n++;
+    }
+    free(raw);
+
+    if (n == 0) {
+        free(entries);
+        free(ordered);
+        job_table_unlock();
+        return;
+    }
+
+    /* 3. Sort: FIFO by submission order; PRIORITY by effective priority then older first. */
+    qsort(entries, n, sizeof *entries, g_algo == ALGO_PRIORITY ? cmp_priority : cmp_fifo);
+    for (size_t i = 0; i < n; i++)
+        ordered[i] = entries[i].job;
+
+    /* Snapshot non-DEAD workers once for this pass. */
+    worker_view_t workers[SCHED_MAX_WORKERS];
+    size_t nw = h->snapshot_workers(workers, SCHED_MAX_WORKERS);
+
+    uint32_t total_cluster_cores = 0;
+    for (size_t i = 0; i < nw; i++)
+        total_cluster_cores += workers[i].total_cores;
+
+    quota_begin_pass();
+
+    /* 4. Per-job loop in exact Order of Scheduling Decisions. */
+    for (size_t i = 0; i < n; i++) {
+        job_t *j = entries[i].job;
+        if (j->state != JOB_QUEUED)
+            continue;
+
+        /* (a) Preempted-job hold (Section 10) */
+        if (j->held_by_prio1_job_id != 0)
+            continue;
+
+        /* (b) Fair-share user quota (Section 11) */
+        if (quota_should_skip(j, ordered, n, total_cluster_cores))
+            continue;
+
+        /* (c) Resource match + migration source exclusion (only if another qualifies) */
+        bool has_non_excluded = false;
+        if (j->excluded_worker_id != JOB_NO_WORKER) {
+            for (size_t k = 0; k < nw; k++) {
+                if (workers[k].id != j->excluded_worker_id && worker_fits(&workers[k], j)) {
+                    has_non_excluded = true;
+                    break;
+                }
+            }
+        }
+
+        worker_view_t cands[SCHED_MAX_WORKERS];
+        size_t        cand_idx[SCHED_MAX_WORKERS];
+        size_t        cand_n = 0;
+
+        for (size_t k = 0; k < nw; k++) {
+            if (!worker_fits(&workers[k], j))
+                continue;
+            if (has_non_excluded && workers[k].id == j->excluded_worker_id)
+                continue;
+            cands[cand_n]    = workers[k];
+            cand_idx[cand_n] = k;
+            cand_n++;
+        }
+
+        /* (d) No match: Prio 1 tries preemption; FIFO stops pass; PRIORITY moves on. */
+        if (cand_n == 0) {
+            if (j->spec.prio == 1)
+                preempt_try(j);
+            if (g_algo == ALGO_FIFO)
+                break;
+            continue;
+        }
+
+        /* (e) Choose one worker (Sections 4D + 13) */
+        uint32_t runner_up = 0;
+        char     reason[128] = "";
+        int best = lb_choose_worker(cands, cand_n, j, &runner_up, reason, sizeof reason);
+        if (best < 0)
+            continue;
+
+        worker_view_t *chosen = &workers[cand_idx[best]];
+
+        /* Reserve resources under worker_table lock (re-checks freshness). */
+        if (h->reserve_resources &&
+            h->reserve_resources(chosen->id, j->spec.cores, j->spec.ram_mb, j->spec.gpus) != 0) {
+            continue;
+        }
+
+        if (cand_n > 1 && runner_up != 0) {
+            log_line("SCHEDULER", "Job %u -> Worker %u (chosen over %u: %s)",
+                     (unsigned)j->id, (unsigned)chosen->id, (unsigned)runner_up,
+                     reason[0] ? reason : "tiebreaker");
+        } else {
+            log_line("SCHEDULER", "Job %u -> Worker %u (only qualifying worker)",
+                     (unsigned)j->id, (unsigned)chosen->id);
+        }
+
+        /* Unlink from queue and dispatch checkpoint + binary. */
+        job_queue_remove(j->id);
+        j->assigned_worker_id = chosen->id;
+
+        bool send_full_binary = !j->is_path_cmd &&
+                                (j->binary_sha1[0] == '\0' ||
+                                 !cache_map_has(chosen->id, j->binary_sha1));
+
+        void    *cp_data = NULL;
+        size_t   cp_len  = 0;
+        uint32_t cp_seq  = 0;
+        if (checkpoint_store_get_copy(j->id, &cp_data, &cp_len, &cp_seq) != 0) {
+            cp_data = NULL;
+            cp_len  = 0;
+            cp_seq  = 0;
+        }
+
+        int drc = 0;
+        if (h->dispatch)
+            drc = h->dispatch(chosen->id, j, cp_data, cp_len, cp_seq, send_full_binary);
+        free(cp_data);
+
+        if (drc != 0) {
+            /* Rollback: release resources and return job to queue without burning an attempt. */
+            if (h->release_resources)
+                h->release_resources(chosen->id, j->spec.cores, j->spec.ram_mb, j->spec.gpus);
+            j->assigned_worker_id = JOB_NO_WORKER;
+            job_queue_push_force(j);
+            continue;
+        }
+
+        /* Dispatch succeeded: update local snapshot for remaining jobs in this pass. */
+        chosen->free_cores  -= j->spec.cores;
+        chosen->free_ram_mb -= j->spec.ram_mb;
+        chosen->free_gpus   -= j->spec.gpus;
+        chosen->running_jobs++;
+
+        if (!j->is_path_cmd && send_full_binary && j->binary_sha1[0] != '\0')
+            cache_map_add(chosen->id, j->binary_sha1);
+
+        j->excluded_worker_id = JOB_NO_WORKER;
+        job_set_state(j, JOB_RUNNING, "dispatched");
+    }
+
+    free(entries);
+    free(ordered);
+    job_table_unlock();
 }
