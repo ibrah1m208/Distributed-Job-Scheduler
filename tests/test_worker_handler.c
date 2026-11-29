@@ -85,8 +85,9 @@ void job_table_on_finished(uint32_t job_id, int32_t exit_code, int32_t term_sign
     snprintf(R.fin_reason, sizeof R.fin_reason, "%s", reason);
     pthread_mutex_unlock(&g_stub);
 }
-void job_table_on_stopped(uint32_t job_id, uint32_t kind, const char *reason)
+void job_table_on_stopped(uint32_t job_id, uint32_t kind, const char *reason, uint32_t worker_id)
 {
+    (void)worker_id;
     pthread_mutex_lock(&g_stub);
     R.stopped++; R.stop_job = job_id; R.stop_kind = kind;
     snprintf(R.stop_reason, sizeof R.stop_reason, "%s", reason);

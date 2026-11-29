@@ -468,13 +468,15 @@ void job_table_on_finished(uint32_t job_id, int32_t exit_code, int32_t term_sign
     pthread_mutex_unlock(&g_table_lock);
 }
 
-void job_table_on_stopped(uint32_t job_id, uint32_t kind, const char *reason)
+void job_table_on_stopped(uint32_t job_id, uint32_t kind, const char *reason, uint32_t worker_id)
 {
     const sched_hooks_t *h = sched_hooks();
 
     pthread_mutex_lock(&g_table_lock);
     job_t *j = job_table_find(job_id);
-    if (!j || j->state != JOB_RUNNING) {        /* cancel already transitioned & released */
+    if (!j || j->state != JOB_RUNNING ||
+        (worker_id != JOB_NO_WORKER && j->assigned_worker_id != worker_id)) {
+        /* Stale message after cancel/rescue/preemption or from an old worker. */
         pthread_mutex_unlock(&g_table_lock);
         return;
     }

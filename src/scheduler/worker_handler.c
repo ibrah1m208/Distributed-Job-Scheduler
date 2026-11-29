@@ -117,7 +117,6 @@ static int on_job_finished(uint32_t wid, const msg_header_t *h, const char *buf)
 /* MSG_JOB_STOPPED: msg_job_stopped_t (cancelled / preempted / migrated / rejected). */
 static int on_job_stopped(uint32_t wid, const msg_header_t *h, const char *buf)
 {
-    (void)wid;
     if (h->len != sizeof(msg_job_stopped_t))
         return -1;
 
@@ -126,7 +125,7 @@ static int on_job_stopped(uint32_t wid, const msg_header_t *h, const char *buf)
     char reason[REASON_MAX_LEN];
     copy_netstr(reason, sizeof reason, s.reason, sizeof s.reason);
 
-    job_table_on_stopped(ntohl(s.job_id), ntohl(s.kind), reason);
+    job_table_on_stopped(ntohl(s.job_id), ntohl(s.kind), reason, wid);
     sched_policy_kick();
     return 0;
 }
