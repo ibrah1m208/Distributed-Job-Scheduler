@@ -24,6 +24,7 @@
 #include "common/log.h"
 #include "common/proto.h"
 #include "common/sha1.h"
+#include "scheduler/cron.h"
 #include "scheduler/dependencies.h"
 #include "scheduler/job_queue.h"
 #include "scheduler/preempt.h"
@@ -248,6 +249,8 @@ proto_err_t job_table_submit(const job_spec_t *spec, const char *user,
         set_err(err_msg, err_len, "cannot combine -every with -depends-on");
         return ERR_BAD_REQUEST;
     }
+    if (spec->cron_every_sec > 0)
+        return cron_add_template(spec, user, job_id_out, err_msg, err_len);
 
     /* Inspect binary outside the table lock: readable regular file -> hash + transfer;
      * otherwise treat as a bare PATH command (e.g. "ls") with no transfer. */
