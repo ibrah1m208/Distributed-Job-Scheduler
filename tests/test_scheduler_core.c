@@ -14,6 +14,7 @@
 #include "scheduler/job_queue.h"
 #include "scheduler/job_table.h"
 #include "scheduler/load_balance.h"
+#include "scheduler/preempt.h"
 #include "scheduler/quota.h"
 #include "scheduler/sched_hooks.h"
 #include "scheduler/sched_policy.h"
@@ -820,6 +821,108 @@ static void test_step8_quota(void)
     job_table_shutdown();
 }
 
+/* ------------------------------------------------------------ Step 9: preemption */
+static void test_step9_preempt(void)
+{
+    printf("test_step9_preempt\n");
+
+    sched_hooks_t h;
+    memset(&h, 0, sizeof h);
+    h.snapshot_workers  = s4_snapshot;
+    h.reserve_resources = s4_reserve;
+    h.release_resources = s4_release;
+    h.dispatch          = s4_dispatch;
+    h.kill_worker_job   = mock_kill;
+    h.notify_event      = mock_notify;
+
+    pthread_mutex_lock(&s4_mtx);
+    s4_nw = 1;
+    s4_workers[0] = make_worker(1001, WORKER_ALIVE, 4, 4096, 0);
+    pthread_mutex_unlock(&s4_mtx);
+    atomic_store(&s4_dispatch_count, 0);
+    atomic_store(&s4_dispatch_rc, 0);
+    mock_kills = 0;
+
+    CHECK(sched_policy_init(ALGO_PRIORITY, &h) == 0);
+
+    char err[REASON_MAX_LEN];
+    job_state_t st;
+    uint32_t id_nonpre = 0, id_p2 = 0, id_p3 = 0, id_p1 = 0;
+
+    /* 1. Non-preemptible job is never evicted */
+    job_spec_t nonpre = make_spec3("ls", 4, 3);
+    nonpre.preemptible = false;
+    CHECK(job_table_submit(&nonpre, "lordz", &id_nonpre, &st, err, sizeof err) == ERR_NONE);
+    sched_policy_tick();
+    CHECK(atomic_load(&s4_dispatch_count) == 1);
+
+    job_spec_t p1 = make_spec3("ls", 2, 1);
+    CHECK(job_table_submit(&p1, "kaush", &id_p1, &st, err, sizeof err) == ERR_NONE);
+    sched_policy_tick();
+    CHECK(mock_kills == 0);
+    CHECK(job_table_cancel(id_nonpre, "lordz") == ERR_NONE);
+    CHECK(job_table_cancel(id_p1, "kaush") == ERR_NONE);
+
+    /* 2. Minimum victim selection: Prio 2 (2c) + Prio 3 (2c) running; 2c Prio 1 arrives ->
+     *    ONLY Prio 3 is killed, Prio 2 stays RUNNING, no attempt used, kill reason "preempt..." */
+    pthread_mutex_lock(&s4_mtx);
+    s4_workers[0] = make_worker(1001, WORKER_ALIVE, 4, 4096, 0);
+    pthread_mutex_unlock(&s4_mtx);
+    atomic_store(&s4_dispatch_count, 0);
+    mock_kills = 0;
+    CHECK(sched_policy_init(ALGO_PRIORITY, &h) == 0);
+
+    job_spec_t p2_pre = make_spec3("ls", 2, 2); p2_pre.preemptible = true;
+    job_spec_t p3_pre = make_spec3("ls", 2, 3); p3_pre.preemptible = true;
+    CHECK(job_table_submit(&p2_pre, "lordz", &id_p2, &st, err, sizeof err) == ERR_NONE);
+    CHECK(job_table_submit(&p3_pre, "mdot",  &id_p3, &st, err, sizeof err) == ERR_NONE);
+    sched_policy_tick();
+    CHECK(atomic_load(&s4_dispatch_count) == 2);
+
+    /* Prio 1 arrives */
+    CHECK(job_table_submit(&p1, "kaush", &id_p1, &st, err, sizeof err) == ERR_NONE);
+    sched_policy_tick(); /* Pass 1: no match -> preempts id_p3 */
+    CHECK(mock_kills == 1 && mock_last_kill_job == id_p3);
+    CHECK(strncmp(mock_last_kill_reason, "preempt", 7) == 0);
+
+    job_status_t status;
+    CHECK(job_table_get_status(id_p2, &status) == ERR_NONE && status.state == JOB_RUNNING);
+    CHECK(job_table_get_status(id_p3, &status) == ERR_NONE && status.state == JOB_QUEUED);
+    CHECK(status.attempts == 0); /* no attempt consumed */
+
+    job_table_lock();
+    job_t *vp3 = job_table_find(id_p3);
+    CHECK(vp3 && vp3->held_by_prio1_job_id == id_p1);
+    job_table_unlock();
+
+    /* Pass 2: Prio 1 starts, hold on id_p3 is released; id_p3 still doesn't fit (0 cores free) */
+    atomic_store(&s4_dispatch_count, 0);
+    sched_policy_tick();
+    CHECK(atomic_load(&s4_dispatch_count) == 1 && s4_dispatched_jobs[0] == id_p1);
+
+    job_table_lock();
+    CHECK(vp3->held_by_prio1_job_id == 0);
+    job_table_unlock();
+
+    /* 3. Cancel Prio 1 before it starts -> releases hold on victim */
+    CHECK(job_table_cancel(id_p2, "lordz") == ERR_NONE);
+    /* Re-preempt id_p3 by another Prio 1, then cancel that Prio 1 */
+    uint32_t id_p1b = 0;
+    job_spec_t p1_big = make_spec3("ls", 4, 1);
+    CHECK(job_table_submit(&p1_big, "kaush", &id_p1b, &st, err, sizeof err) == ERR_NONE);
+    sched_policy_tick(); /* id_p1b can't fit (id_p1 is 2c non-preemptible), verify cancel release directly */
+    job_table_lock();
+    vp3->held_by_prio1_job_id = id_p1b;
+    job_table_unlock();
+    CHECK(job_table_cancel(id_p1b, "kaush") == ERR_NONE);
+    job_table_lock();
+    CHECK(vp3->held_by_prio1_job_id == 0);
+    job_table_unlock();
+
+    job_queue_shutdown();
+    job_table_shutdown();
+}
+
 int main(void)
 {
     test_job_table_basic();
@@ -831,6 +934,7 @@ int main(void)
     test_step6_ticker();
     test_step7_dependencies();
     test_step8_quota();
+    test_step9_preempt();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

@@ -26,6 +26,7 @@
 #include "common/sha1.h"
 #include "scheduler/dependencies.h"
 #include "scheduler/job_queue.h"
+#include "scheduler/preempt.h"
 #include "scheduler/sched_hooks.h"
 
 #define JOB_BUCKETS 256
@@ -210,7 +211,8 @@ void job_set_state(job_t *job, job_state_t new_state, const char *reason)
 
     if (job_state_is_terminal(new_state))
         dependencies_on_job_terminal(job->id, new_state);
-    /* TODO Step 9: if (new_state == JOB_RUNNING || job_state_is_terminal(new_state)) preempt_release_holds(job->id); */
+    if (new_state == JOB_RUNNING || job_state_is_terminal(new_state))
+        preempt_release_holds(job->id);
 }
 
 /* ---------------------------------------------------------------- client entry points (Step 3) */
