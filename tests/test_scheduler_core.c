@@ -11,6 +11,7 @@
 
 #include "common/proto.h"
 #include "scheduler/cache_map.h"
+#include "scheduler/checkpoint_store.h"
 #include "scheduler/cron.h"
 #include "scheduler/dependencies.h"
 #include "scheduler/job_queue.h"
@@ -996,7 +997,7 @@ static void test_step11_cache_and_tiebreaker(void)
     char list[2][SHA1_HEX_LEN];
     snprintf(list[0], SHA1_HEX_LEN, "%s", h1);
     snprintf(list[1], SHA1_HEX_LEN, "%s", h2);
-    cache_map_set_all(1002, list, 2);
+    cache_map_set_all(1002, (const char (*)[SHA1_HEX_LEN])list, 2);
     CHECK(cache_map_has(1002, h1) && cache_map_has(1002, h2));
 
     /* Idle-uncached (1001) beats busy-cached (1002) */
@@ -1028,6 +1029,112 @@ static void test_step11_cache_and_tiebreaker(void)
     cache_map_shutdown();
 }
 
+/* ------------------------------------------------------------ Step 12: checkpoint_store & migrate */
+static uint32_t s12_migrated_job = 0;
+static uint32_t s12_migrated_wid = 0;
+static uint32_t s12_last_cp_seq  = 0;
+static size_t   s12_last_cp_len  = 0;
+static char     s12_last_cp_data[64];
+
+static int s12_migrate_hook(uint32_t wid, uint32_t job_id)
+{
+    s12_migrated_wid = wid;
+    s12_migrated_job = job_id;
+    return 0;
+}
+
+static int s12_dispatch(uint32_t wid, const job_t *job,
+                        const void *cp_data, size_t cp_len, uint32_t cp_seq,
+                        bool send_full_binary)
+{
+    s12_last_cp_seq = cp_seq;
+    s12_last_cp_len = cp_len;
+    if (cp_data && cp_len > 0 && cp_len <= sizeof s12_last_cp_data)
+        memcpy(s12_last_cp_data, cp_data, cp_len);
+    return s4_dispatch(wid, job, cp_data, cp_len, cp_seq, send_full_binary);
+}
+
+static void test_step12_checkpoint_and_migrate(void)
+{
+    printf("test_step12_checkpoint_and_migrate\n");
+
+    sched_hooks_t h;
+    memset(&h, 0, sizeof h);
+    h.snapshot_workers   = s4_snapshot;
+    h.reserve_resources  = s4_reserve;
+    h.release_resources  = s4_release;
+    h.dispatch           = s12_dispatch;
+    h.migrate_worker_job = s12_migrate_hook;
+    h.notify_event       = mock_notify;
+
+    pthread_mutex_lock(&s4_mtx);
+    s4_nw = 2;
+    s4_workers[0] = make_worker(1001, WORKER_ALIVE, 4, 4096, 0);
+    s4_workers[1] = make_worker(1002, WORKER_ALIVE, 4, 4096, 0);
+    pthread_mutex_unlock(&s4_mtx);
+    atomic_store(&s4_dispatch_count, 0);
+    atomic_store(&s4_dispatch_rc, 0);
+    s12_migrated_job = s12_migrated_wid = 0;
+
+    CHECK(sched_policy_init(ALGO_FIFO, &h) == 0);
+
+    char err[REASON_MAX_LEN];
+    job_state_t st;
+    uint32_t jid = 0;
+    job_spec_t sp = make_spec3("ls", 1, 2);
+    CHECK(job_table_submit(&sp, "lordz", &jid, &st, err, sizeof err) == ERR_NONE);
+
+    /* Cannot migrate before RUNNING */
+    CHECK(checkpoint_store_migrate(jid, "lordz", err, sizeof err) == ERR_BAD_REQUEST);
+    CHECK(checkpoint_store_migrate(999, "lordz", err, sizeof err) == ERR_NO_SUCH_JOB);
+
+    /* Start on Worker 1001 */
+    sched_policy_tick();
+    CHECK(atomic_load(&s4_dispatch_count) == 1 && s4_dispatched_workers[0] == 1001);
+
+    /* Store two checkpoints -> latest wins */
+    CHECK(checkpoint_store_put(jid, 1, "step1", 5) == 0);
+    CHECK(checkpoint_store_put(jid, 2, "step2-blob", 10) == 0);
+
+    job_status_t status;
+    CHECK(job_table_get_status(jid, &status) == ERR_NONE);
+    CHECK(status.has_checkpoint && status.ckpt_seq == 2 && status.ckpt_size == 10);
+
+    /* Migrate: ownership enforced, then migrates off 1001 without consuming attempt */
+    CHECK(checkpoint_store_migrate(jid, "kaush", err, sizeof err) == ERR_NOT_OWNER);
+    CHECK(checkpoint_store_migrate(jid, "lordz", err, sizeof err) == ERR_NONE);
+    CHECK(s12_migrated_job == jid && s12_migrated_wid == 1001);
+    CHECK(job_table_get_status(jid, &status) == ERR_NONE);
+    CHECK(status.state == JOB_QUEUED && status.attempts == 0);
+
+    /* Next pass: excludes 1001 and dispatches to 1002 with checkpoint seq 2 */
+    atomic_store(&s4_dispatch_count, 0);
+    s12_last_cp_seq = 0; s12_last_cp_len = 0;
+    sched_policy_tick();
+    CHECK(atomic_load(&s4_dispatch_count) == 1 && s4_dispatched_workers[0] == 1002);
+    CHECK(s12_last_cp_seq == 2 && s12_last_cp_len == 10);
+    CHECK(memcmp(s12_last_cp_data, "step2-blob", 10) == 0);
+
+    /* Fallback: migrate off 1002 when 1001 is DEAD -> falls back to 1002 */
+    pthread_mutex_lock(&s4_mtx);
+    s4_nw = 1;
+    s4_workers[0] = make_worker(1002, WORKER_ALIVE, 4, 4096, 0);
+    pthread_mutex_unlock(&s4_mtx);
+    CHECK(checkpoint_store_migrate(jid, "lordz", err, sizeof err) == ERR_NONE);
+    atomic_store(&s4_dispatch_count, 0);
+    sched_policy_tick();
+    CHECK(atomic_load(&s4_dispatch_count) == 1 && s4_dispatched_workers[0] == 1002);
+
+    /* Terminal state drops checkpoint */
+    job_table_on_finished(jid, 0, 0, "");
+    ckpt_info_t info;
+    CHECK(!checkpoint_store_get_info(jid, &info));
+
+    checkpoint_store_shutdown();
+    job_queue_shutdown();
+    job_table_shutdown();
+}
+
 int main(void)
 {
     test_job_table_basic();
@@ -1042,6 +1149,7 @@ int main(void)
     test_step9_preempt();
     test_step10_cron();
     test_step11_cache_and_tiebreaker();
+    test_step12_checkpoint_and_migrate();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

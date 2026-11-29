@@ -212,8 +212,10 @@ void job_set_state(job_t *job, job_state_t new_state, const char *reason)
         break;
     }
 
-    if (job_state_is_terminal(new_state))
+    if (job_state_is_terminal(new_state)) {
         dependencies_on_job_terminal(job->id, new_state);
+        checkpoint_store_drop(job->id);
+    }
     if (new_state == JOB_RUNNING || job_state_is_terminal(new_state))
         preempt_release_holds(job->id);
 }
@@ -352,7 +354,15 @@ proto_err_t job_table_get_status(uint32_t job_id, job_status_t *out)
     out->group_id           = j->spec.group_id;
     out->remaining_deps     = j->remaining_deps;
     out->cron_template_id   = j->cron_template_id;
-    out->has_checkpoint     = false;            /* TODO Step 12: checkpoint_store_get_info */
+    ckpt_info_t ckpt;
+    if (checkpoint_store_get_info(job_id, &ckpt)) {
+        out->has_checkpoint = true;
+        out->ckpt_seq       = ckpt.seq;
+        out->ckpt_size      = ckpt.size;
+        out->ckpt_age_sec   = ckpt.age_sec;
+    } else {
+        out->has_checkpoint = false;
+    }
 
     pthread_mutex_unlock(&g_table_lock);
     return ERR_NONE;
