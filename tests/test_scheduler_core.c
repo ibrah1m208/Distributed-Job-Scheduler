@@ -10,9 +10,11 @@
 #include <unistd.h>
 
 #include "common/proto.h"
+#include "scheduler/dependencies.h"
 #include "scheduler/job_queue.h"
 #include "scheduler/job_table.h"
 #include "scheduler/load_balance.h"
+#include "scheduler/quota.h"
 #include "scheduler/sched_hooks.h"
 #include "scheduler/sched_policy.h"
 
@@ -663,7 +665,160 @@ static void test_step6_ticker(void)
     sched_policy_stop();
 }
 
-/* TODO Step 8: quota boundary (exactly 50% is NOT over) */
+/* ------------------------------------------------------------ Step 7: dependencies */
+static void test_step7_dependencies(void)
+{
+    printf("test_step7_dependencies\n");
+
+    sched_hooks_t h;
+    memset(&h, 0, sizeof h);
+    h.release_resources = mock_release;
+    h.kill_worker_job   = mock_kill;
+    h.notify_event      = mock_notify;
+    CHECK(sched_policy_init(ALGO_FIFO, &h) == 0);
+
+    char err[REASON_MAX_LEN];
+    job_state_t st;
+    uint32_t id1 = 0, id2 = 0, id3 = 0, id4 = 0, id5 = 0;
+
+    /* Two jobs in group 7, one standalone */
+    job_spec_t g7a = make_spec3("ls", 1, 2); g7a.group_id = 7;
+    job_spec_t g7b = make_spec3("ls", 1, 2); g7b.group_id = 7;
+    job_spec_t s1  = make_spec3("ls", 1, 2);
+    CHECK(job_table_submit(&g7a, "lordz", &id1, &st, err, sizeof err) == ERR_NONE);
+    CHECK(job_table_submit(&g7b, "lordz", &id2, &st, err, sizeof err) == ERR_NONE);
+    CHECK(job_table_submit(&s1,  "lordz", &id3, &st, err, sizeof err) == ERR_NONE);
+
+    /* 1. Parse "3,g7" expands g7 at submit time and deduplicates */
+    uint32_t parsed[MAX_DEPS];
+    uint32_t pcount = 0;
+    job_table_lock();
+    CHECK(dependencies_parse("3,g7,3", parsed, MAX_DEPS, &pcount, err, sizeof err) == ERR_NONE);
+    CHECK(pcount == 3);
+    /* Reject unknown job / unknown group */
+    CHECK(dependencies_parse("999", parsed, MAX_DEPS, &pcount, err, sizeof err) == ERR_BAD_REQUEST);
+    CHECK(dependencies_parse("g88", parsed, MAX_DEPS, &pcount, err, sizeof err) == ERR_BAD_REQUEST);
+    job_table_unlock();
+
+    /* 2. Reject -every combined with -depends-on */
+    job_spec_t bad_cron = make_spec3("ls", 1, 2);
+    bad_cron.cron_every_sec = 5;
+    bad_cron.depends_on_ids[0] = id1;
+    bad_cron.depends_count = 1;
+    CHECK(job_table_submit(&bad_cron, "lordz", &id4, &st, err, sizeof err) == ERR_BAD_REQUEST);
+
+    /* 3. Job waiting on g7 (id1, id2) -> WAITING -> QUEUED when both complete */
+    job_spec_t wait_g7 = make_spec3("ls", 1, 2);
+    wait_g7.depends_on_ids[0] = id1;
+    wait_g7.depends_on_ids[1] = id2;
+    wait_g7.depends_count = 2;
+    CHECK(job_table_submit(&wait_g7, "lordz", &id4, &st, err, sizeof err) == ERR_NONE);
+    CHECK(st == JOB_WAITING);
+    CHECK(job_queue_count() == 3); /* id4 is NOT in job_queue while WAITING */
+
+    /* Another job joins group 7 AFTER id4 was submitted -> must NOT affect id4 */
+    CHECK(job_table_submit(&g7a, "lordz", &id5, &st, err, sizeof err) == ERR_NONE);
+
+    force_job_running(id1, 1001);
+    job_table_on_finished(id1, 0, 0, "");
+    job_status_t status;
+    CHECK(job_table_get_status(id4, &status) == ERR_NONE && status.state == JOB_WAITING);
+    CHECK(status.remaining_deps == 1);
+
+    force_job_running(id2, 1001);
+    job_table_on_finished(id2, 0, 0, "");
+    CHECK(job_table_get_status(id4, &status) == ERR_NONE && status.state == JOB_QUEUED);
+    CHECK(status.remaining_deps == 0);
+
+    /* 4. Cascade cancellation: A <- B <- C; A fails -> B and C both CANCELLED */
+    uint32_t a_id = 0, b_id = 0, c_id = 0;
+    CHECK(job_table_submit(&s1, "mdot", &a_id, &st, err, sizeof err) == ERR_NONE);
+
+    job_spec_t dep_b = make_spec3("ls", 1, 2);
+    dep_b.depends_on_ids[0] = a_id; dep_b.depends_count = 1;
+    CHECK(job_table_submit(&dep_b, "mdot", &b_id, &st, err, sizeof err) == ERR_NONE);
+
+    job_spec_t dep_c = make_spec3("ls", 1, 2);
+    dep_c.depends_on_ids[0] = b_id; dep_c.depends_count = 1;
+    CHECK(job_table_submit(&dep_c, "mdot", &c_id, &st, err, sizeof err) == ERR_NONE);
+
+    force_job_running(a_id, 1001);
+    job_table_on_finished(a_id, 1, 0, "nonzero exit");
+    CHECK(job_table_get_status(a_id, &status) == ERR_NONE && status.state == JOB_FAILED);
+    CHECK(job_table_get_status(b_id, &status) == ERR_NONE && status.state == JOB_CANCELLED);
+    CHECK(job_table_get_status(c_id, &status) == ERR_NONE && status.state == JOB_CANCELLED);
+
+    job_queue_shutdown();
+    job_table_shutdown();
+}
+
+/* ------------------------------------------------------------ Step 8: quota */
+static void test_step8_quota(void)
+{
+    printf("test_step8_quota\n");
+
+    sched_hooks_t h;
+    memset(&h, 0, sizeof h);
+    h.snapshot_workers  = s4_snapshot;
+    h.reserve_resources = s4_reserve;
+    h.release_resources = s4_release;
+    h.dispatch          = s4_dispatch;
+
+    /* 1. Boundary: exactly 50% (2 of 4 cores) is NOT over quota; 3 of 4 IS over quota */
+    pthread_mutex_lock(&s4_mtx);
+    s4_nw = 1;
+    s4_workers[0] = make_worker(1001, WORKER_ALIVE, 4, 4096, 0);
+    pthread_mutex_unlock(&s4_mtx);
+    atomic_store(&s4_dispatch_count, 0);
+    atomic_store(&s4_dispatch_rc, 0);
+
+    CHECK(sched_policy_init(ALGO_PRIORITY, &h) == 0);
+
+    char err[REASON_MAX_LEN];
+    job_state_t st;
+    uint32_t r1 = 0, q_mdot = 0, q_kaush = 0;
+
+    job_spec_t two_cores = make_spec3("ls", 2, 1);
+    CHECK(job_table_submit(&two_cores, "mdot", &r1, &st, err, sizeof err) == ERR_NONE);
+    force_job_running(r1, 1001);
+    pthread_mutex_lock(&s4_mtx);
+    s4_workers[0].free_cores -= 2;
+    s4_workers[0].running_jobs = 1;
+    pthread_mutex_unlock(&s4_mtx);
+
+    job_table_lock();
+    CHECK(!quota_user_over("mdot", 4)); /* exactly 50% is NOT over */
+    job_table_unlock();
+
+    /* 2. Spec example: 4-core worker, mdot runs 3 cores (75% > 50%), has 2-core Prio 1 queued,
+     *    kaush submits 1-core Prio 3 -> kaush's job runs despite lower priority. */
+    pthread_mutex_lock(&s4_mtx);
+    s4_workers[0] = make_worker(1001, WORKER_ALIVE, 4, 4096, 0);
+    pthread_mutex_unlock(&s4_mtx);
+    atomic_store(&s4_dispatch_count, 0);
+    CHECK(sched_policy_init(ALGO_PRIORITY, &h) == 0);
+
+    job_spec_t three_cores = make_spec3("ls", 3, 1);
+    job_spec_t mdot_q      = make_spec3("ls", 1, 1); /* fits in remaining 1 core too! */
+    job_spec_t kaush_q     = make_spec3("ls", 1, 3); /* lower priority than mdot_q */
+
+    CHECK(job_table_submit(&three_cores, "mdot", &r1, &st, err, sizeof err) == ERR_NONE);
+    force_job_running(r1, 1001);
+    pthread_mutex_lock(&s4_mtx);
+    s4_workers[0].free_cores = 1;
+    s4_workers[0].running_jobs = 1;
+    pthread_mutex_unlock(&s4_mtx);
+
+    CHECK(job_table_submit(&mdot_q,  "mdot",  &q_mdot,  &st, err, sizeof err) == ERR_NONE);
+    CHECK(job_table_submit(&kaush_q, "kaush", &q_kaush, &st, err, sizeof err) == ERR_NONE);
+
+    sched_policy_tick();
+    CHECK(atomic_load(&s4_dispatch_count) == 1);
+    CHECK(s4_dispatched_jobs[0] == q_kaush); /* kaush ran instead of mdot */
+
+    job_queue_shutdown();
+    job_table_shutdown();
+}
 
 int main(void)
 {
@@ -674,6 +829,8 @@ int main(void)
     test_step4_sched_policy();
     test_step5_load_balance();
     test_step6_ticker();
+    test_step7_dependencies();
+    test_step8_quota();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

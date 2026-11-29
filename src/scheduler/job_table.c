@@ -24,6 +24,7 @@
 #include "common/log.h"
 #include "common/proto.h"
 #include "common/sha1.h"
+#include "scheduler/dependencies.h"
 #include "scheduler/job_queue.h"
 #include "scheduler/sched_hooks.h"
 
@@ -207,7 +208,8 @@ void job_set_state(job_t *job, job_state_t new_state, const char *reason)
         break;
     }
 
-    /* TODO Step 7: if (job_state_is_terminal(new_state)) dependencies_on_job_terminal(job->id, new_state); */
+    if (job_state_is_terminal(new_state))
+        dependencies_on_job_terminal(job->id, new_state);
     /* TODO Step 9: if (new_state == JOB_RUNNING || job_state_is_terminal(new_state)) preempt_release_holds(job->id); */
 }
 
@@ -236,6 +238,14 @@ proto_err_t job_table_submit(const job_spec_t *spec, const char *user,
         set_err(err_msg, err_len, "invalid job resource or priority parameters");
         return ERR_BAD_REQUEST;
     }
+    if (spec->depends_count > MAX_DEPS) {
+        set_err(err_msg, err_len, "too many dependencies");
+        return ERR_BAD_REQUEST;
+    }
+    if (spec->cron_every_sec > 0 && spec->depends_count > 0) {
+        set_err(err_msg, err_len, "cannot combine -every with -depends-on");
+        return ERR_BAD_REQUEST;
+    }
 
     /* Inspect binary outside the table lock: readable regular file -> hash + transfer;
      * otherwise treat as a bare PATH command (e.g. "ls") with no transfer. */
@@ -255,8 +265,16 @@ proto_err_t job_table_submit(const job_spec_t *spec, const char *user,
 
     pthread_mutex_lock(&g_table_lock);
 
-    /* Check capacity BEFORE creating the job so QUEUE_FULL does not burn an id or leak a row. */
-    if (job_queue_count() >= JOB_QUEUE_CAPACITY) {
+    for (uint32_t i = 0; i < spec->depends_count; i++) {
+        if (!job_table_find(spec->depends_on_ids[i])) {
+            pthread_mutex_unlock(&g_table_lock);
+            set_err(err_msg, err_len, "unknown dependency job id");
+            return ERR_BAD_REQUEST;
+        }
+    }
+
+    /* Check capacity BEFORE creating a QUEUED job so QUEUE_FULL does not burn an id. */
+    if (spec->depends_count == 0 && job_queue_count() >= JOB_QUEUE_CAPACITY) {
         pthread_mutex_unlock(&g_table_lock);
         set_err(err_msg, err_len, "Queue is full");
         return ERR_QUEUE_FULL;
@@ -273,12 +291,19 @@ proto_err_t job_table_submit(const job_spec_t *spec, const char *user,
     j->binary_size = binary_size;
     snprintf(j->binary_sha1, sizeof j->binary_sha1, "%s", binary_sha1);
 
-    proto_err_t rc = job_queue_push(j);
-    if (rc != ERR_NONE) {
-        j->state = JOB_FAILED;
-        pthread_mutex_unlock(&g_table_lock);
-        set_err(err_msg, err_len, rc == ERR_QUEUE_FULL ? "Queue is full" : "failed to enqueue job");
-        return rc;
+    job_state_t init_state = dependencies_initial_state(j);
+    if (init_state == JOB_WAITING) {
+        job_set_state(j, JOB_WAITING, "waiting on dependencies");
+    } else if (init_state == JOB_CANCELLED) {
+        job_set_state(j, JOB_CANCELLED, "dependency already failed or cancelled");
+    } else {
+        proto_err_t rc = job_queue_push(j);
+        if (rc != ERR_NONE) {
+            j->state = JOB_FAILED;
+            pthread_mutex_unlock(&g_table_lock);
+            set_err(err_msg, err_len, rc == ERR_QUEUE_FULL ? "Queue is full" : "failed to enqueue job");
+            return rc;
+        }
     }
 
     if (job_id_out) *job_id_out = j->id;
