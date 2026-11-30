@@ -16,7 +16,7 @@
 
 #define MAX_ARGS 32
 
-/* Advanced command handlers */
+/* migrate (Section 14), crons / cancel-cron (Section 12): defined at the end. */
 static cmd_result_t cmd_migrate(
     int fd, int argc, char **argv);
 
@@ -174,12 +174,8 @@ static cmd_result_t cmd_submit(int fd, int argc, char **argv)
     uint32_t preemptible = 0;
     char depends_expr[512] = "";
     int seen_cores = 0, seen_ram = 0, seen_time = 0, seen_prio = 0, seen_gpu = 0;
-    int seen_group = 0;
-    int seen_every = 0;
-    int seen_preemptible = 0;
-    int seen_depends = 0;
+    int seen_group = 0, seen_every = 0, seen_preemptible = 0, seen_depends = 0;
 
-    
     for (int i = 2; i < argc; i++) {
         const char *flag = argv[i];
 
@@ -214,28 +210,20 @@ static cmd_result_t cmd_submit(int fd, int argc, char **argv)
         } else if (strcmp(flag, "-gpu") == 0) {
             dup = seen_gpu++;
             bad = parse_uint0(val, UINT32_MAX, &gpus) < 0;   /* 0 GPUs is allowed */
-        }
-        /* TODO (M3): -depends-on, -group, -preemptible, -every */
-        else if (strcmp(flag, "-group") == 0) {
-            dup = group_id != 0;
+        } else if (strcmp(flag, "-group") == 0) {            /* Section 8: positive id */
+            dup = seen_group++;
             bad = parse_uint(val, UINT32_MAX, &group_id) < 0;
-        }
-        else if (strcmp(flag, "-every") == 0) {
-            dup = cron_every_sec != 0;
-            bad = parse_uint(val, UINT32_MAX,
-                            &cron_every_sec) < 0;
-        }
-
-        else if (strcmp(flag, "-depends-on") == 0) {
+        } else if (strcmp(flag, "-every") == 0) {            /* Section 12: seconds > 0 */
+            dup = seen_every++;
+            bad = parse_uint(val, UINT32_MAX, &cron_every_sec) < 0;
+        } else if (strcmp(flag, "-depends-on") == 0) {       /* Section 8: "1,2,g3" */
             dup = seen_depends++;
-
-            bad = strlen(val) >= sizeof depends_expr;
-
+            /* Syntax only; the scheduler checks that the jobs / groups exist. */
+            bad = strlen(val) >= sizeof depends_expr ||
+                  strspn(val, "0123456789,gG") != strlen(val);
             if (!bad)
-                snprintf(depends_expr, sizeof depends_expr,
-                        "%s", val);
-        }
-        else {
+                snprintf(depends_expr, sizeof depends_expr, "%s", val);
+        } else {
             printf("Unknown option: %s\n%s\n", flag, USAGE_SUBMIT);
             return CMD_LOCAL;
         }
@@ -258,12 +246,12 @@ static cmd_result_t cmd_submit(int fd, int argc, char **argv)
         return CMD_LOCAL;
     }
     /* Whether any worker can fit the job is the scheduler's call (Section 4B). */
-
-    /* --- Payload, network byte order --- */
-    if (seen_every && seen_depends) {
+    if (seen_every && seen_depends) {                     /* Section 12 */
         puts("Cannot combine -every with -depends-on");
         return CMD_LOCAL;
     }
+
+    /* --- Payload, network byte order --- */
     msg_submit_t m;
     memset(&m, 0, sizeof m);                     /* zero padding on the wire */
     memcpy(m.binary, path, strlen(path) + 1);   /* fits (checked above); rest stays zero */
@@ -275,9 +263,7 @@ static cmd_result_t cmd_submit(int fd, int argc, char **argv)
     m.group_id = htonl(group_id);
     m.preemptible = htonl(preemptible);
     m.cron_every_sec = htonl(cron_every_sec);
-    snprintf(m.depends_expr,
-         sizeof m.depends_expr,
-         "%s", depends_expr);
+    snprintf(m.depends_expr, sizeof m.depends_expr, "%s", depends_expr);
     /* Reply: MSG_SUBMIT_RESP, printed by commands_print_reply. */
     return send_req(fd, MSG_SUBMIT, &m, sizeof m);
 }
@@ -336,9 +322,10 @@ static cmd_result_t cmd_cancel(int fd, int argc, char **argv)
 static void print_help(void)
 {
     printf("Commands:\n"
-           "  %s\n  %s\n  %s\n  %s\n  %s\n"
+           "  %s\n  %s\n  %s\n  %s\n  %s\n  %s\n  %s\n  %s\n"
            "  help\n  exit | quit\n",
-           USAGE_NODES, USAGE_SUBMIT, USAGE_STATUS, USAGE_LOGS, USAGE_CANCEL);
+           USAGE_NODES, USAGE_SUBMIT, USAGE_STATUS, USAGE_LOGS, USAGE_CANCEL,
+           USAGE_MIGRATE, USAGE_CRONS, USAGE_CANCEL_CRON);
 }
 
 /* ================================================================== */
@@ -377,7 +364,7 @@ cmd_result_t commands_handle(int fd, const char *line)
     else if (strcmp(argv[0], "exit") == 0 || strcmp(argv[0], "quit") == 0)
         res = CMD_QUIT;
     else if (strcmp(argv[0], "migrate") == 0)
-    res = cmd_migrate(fd, argc, argv);
+        res = cmd_migrate(fd, argc, argv);
     else if (strcmp(argv[0], "crons") == 0)
         res = cmd_crons(fd, argc, argv);
     else if (strcmp(argv[0], "cancel-cron") == 0)
@@ -399,12 +386,18 @@ int commands_print_reply(const msg_header_t *h, char *buf)
         int32_t  status = (int32_t)ntohl((uint32_t)r->status);
         uint32_t id     = ntohl(r->job_id);
 
-        if (status == ERR_NONE)
+        char note[REASON_MAX_LEN];
+        memcpy(note, r->note, sizeof note);
+        note[sizeof note - 1] = '\0';                   /* network data: force termination */
+
+        if (status == ERR_NONE && note[0])               /* e.g. "(WAITING on Job 1)" */
+            printf("[Client] Job submitted (%s).\n[Client] Job ID assigned: %u\n", note, (unsigned)id);
+        else if (status == ERR_NONE)
             printf("[Client] Job submitted.\n[Client] Job ID assigned: %u\n", (unsigned)id);
         else if (status == ERR_QUEUE_FULL)
             printf("[Client] Job rejected: queue is full.\n");
         else
-            printf("[Client] Job rejected (error %d).\n", (int)status);
+            printf("[Client] Job rejected.\n");         /* the reason follows as MSG_ERROR */
         return 1;
     }
 
@@ -434,7 +427,7 @@ static cmd_result_t cmd_migrate(
 
     if (argc != 2 ||
         parse_uint(argv[1], UINT32_MAX, &id) < 0) {
-        puts("Usage: migrate <job_id>");
+        puts(USAGE_MIGRATE);
         return CMD_LOCAL;
     }
 
@@ -450,7 +443,7 @@ static cmd_result_t cmd_crons(
     (void)argv;
 
     if (argc != 1) {
-        puts("Usage: crons");
+        puts(USAGE_CRONS);
         return CMD_LOCAL;
     }
 
@@ -465,7 +458,7 @@ static cmd_result_t cmd_cancel_cron(
 
     if (argc != 2 ||
         parse_uint(argv[1], UINT32_MAX, &id) < 0) {
-        puts("Usage: cancel-cron <template_id>");
+        puts(USAGE_CANCEL_CRON);
         return CMD_LOCAL;
     }
 
