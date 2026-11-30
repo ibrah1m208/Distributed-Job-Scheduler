@@ -8,6 +8,7 @@
 #include "scheduler/sched_hooks.h"
 #include "scheduler/sched_policy.h"
 #include "scheduler/worker_table.h"
+#include "scheduler/log_buffer.h"
 #include "common/log.h"
 #include "common/net.h"
 #include "common/util.h"     /* util_hton64 / util_ntoh64 (Member 1) */
@@ -79,21 +80,35 @@ static int on_heartbeat(uint32_t wid, const msg_header_t *h, const char *buf)
     return 0;
 }
 
-/* MSG_JOB_OUTPUT: msg_job_output_t + raw bytes. */
-static int on_job_output(uint32_t wid, const msg_header_t *h, const char *buf)
+
+static int on_job_output(uint32_t wid,
+                         const msg_header_t *h,
+                         const char *buf)
 {
     (void)wid;
+
     if (h->len < sizeof(msg_job_output_t))
         return -1;
 
-    /* TODO (Section 6, log_buffer.c):
-     *   msg_job_output_t o; memcpy(&o, buf, sizeof o);
-     *   log_buffer_append(ntohl(o.job_id), buf + sizeof o, h->len - sizeof o);
-     * which also fans it out to clients following with `logs -f`.
-     * Until then the output is dropped. */
-    (void)buf;
+    msg_job_output_t output;
+    memcpy(&output, buf, sizeof(output));
+
+    uint32_t job_id = ntohl(output.job_id);
+
+    const char *data =
+        buf + sizeof(msg_job_output_t);
+
+    size_t data_len =
+        h->len - sizeof(msg_job_output_t);
+
+    if (data_len > 0)
+        log_buffer_append(job_id,
+                          data,
+                          data_len);
+
     return 0;
 }
+
 
 /* MSG_JOB_FINISHED: msg_job_finished_t (COMPLETED or FAILED, reason = diagnosis). */
 static int on_job_finished(uint32_t wid, const msg_header_t *h, const char *buf)

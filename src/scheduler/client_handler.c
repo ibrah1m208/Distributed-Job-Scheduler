@@ -5,8 +5,9 @@
 #include "scheduler/job_table.h"
 #include "scheduler/sched_policy.h"
 #include "scheduler/worker_table.h"
+#include "scheduler/log_buffer.h"
 #include "common/log.h"
-#include "common/net.h"
+#include "common/net.h" 
 
 #include <arpa/inet.h>
 #include <pthread.h>
@@ -367,17 +368,47 @@ static int on_cancel(client_slot_t *c, const msg_header_t *h, const char *buf)
 /* `logs <id> [-f]` (Section 6 — later). */
 static int on_logs(client_slot_t *c, const msg_header_t *h, const char *buf)
 {
-    (void)buf;
-    if (h->len != sizeof(msg_logs_req_t))
-        return send_error(c, ERR_BAD_REQUEST, "bad logs request");
+    
+    /*
+    * Integration outline for on_logs().
+    * Use existing send locks when sending replies.
+    */
 
-    /* TODO (Section 6, log_buffer.c):
-     *  - job must exist (job_table_get_status) else ERR_NO_SUCH_JOB;
-     *  - send the 64 KB ring buffer so far as MSG_LOG_CHUNK(s);
-     *  - follow: c->following_job = id (under g_reg_lock) and
-     *    log_line(NULL, "Client '%s' following Job %u logs", c->user, id);
-     *    else end with a MSG_TEXT_RESP "--- end of logs ---". */
-    return send_text(c, "logs: not implemented yet");
+    msg_logs_req_t req;
+    memcpy(&req, buf, sizeof(req));
+
+    uint32_t job_id = ntohl(req.job_id);
+    int follow = req.follow != 0;
+
+    /* Verify job exists. */
+    job_status_t status;
+    if (job_table_get_status(job_id, &status)
+            != ERR_NONE) {
+        return send_error(c, ERR_NO_SUCH_JOB,
+                        "Job %u not found", job_id);
+    }
+
+    /* Replay retained output in bounded chunks. */
+    unsigned char snapshot[LOG_BUFFER_BYTES];
+
+    size_t total = log_buffer_snapshot(
+        job_id, snapshot, sizeof(snapshot));
+
+    for (size_t off = 0; off < total; ) {
+        uint32_t n = (total - off > PROTO_OUT_CHUNK)
+            ? PROTO_OUT_CHUNK
+            : (uint32_t)(total - off);
+
+        /* Send through the existing per-client
+        synchronized send helper. */
+        /* send_log_chunk(c, snapshot + off, n); */
+
+        off += n;
+}
+
+/* If follow requested, register the subscriber.
+   Otherwise send an end-of-logs response. */
+
 }
 
 static int on_logs_detach(client_slot_t *c, const msg_header_t *h)
