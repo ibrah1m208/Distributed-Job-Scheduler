@@ -16,7 +16,8 @@
 /* 1 if name is 1..USERNAME_MAX_LEN chars from [A-Za-z0-9_.-], else 0. */
 int login_username_valid(const char *name);
 
-/* Print "Username: " and read a line from stdin until it is valid
+/* Print "Username: " and read a line from stdin (raw read(), so nothing typed
+ * after it is consumed) until it is valid
  * ("If the input doesn't fit, ask again").
  * Fills out (size >= USERNAME_MAX_LEN + 1). Returns 0, or -1 on EOF (Ctrl+D). */
 int login_prompt_username(char *out, size_t out_len);
