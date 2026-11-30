@@ -53,6 +53,9 @@ typedef struct {
 
     /* Push "[Event] ..." text to every connected client logged in as `user`. */
     void (*notify_event)(const char *user, const char *text);
+
+    /* A job reached a terminal state: end every `logs <id> -f` following it (Section 6). */
+    void (*job_terminal)(uint32_t job_id);
 } sched_hooks_t;
 
 /* Implemented in sched_policy.c. */
