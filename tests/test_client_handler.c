@@ -18,6 +18,10 @@
 #include "scheduler/job_table.h"
 #include "scheduler/sched_policy.h"
 #include "scheduler/worker_table.h"
+#include "scheduler/dependencies.h"
+#include "scheduler/cron.h"
+#include "scheduler/log_buffer.h"
+#include "scheduler/checkpoint_store.h"
 #include "common/log.h"
 #include "common/net.h"
 
@@ -71,6 +75,73 @@ void sched_policy_kick(void) { S.kicks++; }
 size_t worker_table_format_nodes(char *buf, size_t len)
 {
     return (size_t)snprintf(buf, len, "--- Cluster Status ---\n1001 ALIVE\n");
+}
+
+/* ================================================================== */
+/* Test doubles for Member 2 client-handler integrations               */
+/* These satisfy isolated linking, not production subsystem tests.    */
+/* ================================================================== */
+proto_err_t dependencies_parse(const char *dep_str, uint32_t *out_ids,
+                               size_t max, uint32_t *out_count,
+                               char *err, size_t err_len)
+{
+    (void)out_ids;
+    (void)max;
+    if (out_count) *out_count = 0;
+    if (err && err_len) err[0] = '\0';
+    if (!dep_str || !dep_str[0]) return ERR_NONE;
+    if (err && err_len) snprintf(err, err_len, "Mock dependency not configured");
+    return ERR_BAD_REQUEST;
+}
+
+proto_err_t cron_add_template(const job_spec_t *spec, const char *user,
+                              uint32_t *template_id_out,
+                              char *err, size_t err_len)
+{
+    (void)spec;
+    (void)user;
+    if (template_id_out) *template_id_out = 1;
+    if (err && err_len) err[0] = '\0';
+    return ERR_NONE;
+}
+
+size_t log_buffer_snapshot(uint32_t job_id, void *dst, size_t capacity)
+{
+    static const char sample[] = "Mock job output\n";
+    (void)job_id;
+    if (!dst || capacity == 0) return 0;
+    size_t len = sizeof(sample) - 1;
+    if (len > capacity) len = capacity;
+    memcpy(dst, sample, len);
+    return len;
+}
+
+proto_err_t checkpoint_store_migrate(uint32_t job_id,
+                                     const char *requested_by,
+                                     char *msg, size_t msg_len)
+{
+    (void)requested_by;
+    if (msg && msg_len)
+        snprintf(msg, msg_len, "Migrating Job %u", (unsigned)job_id);
+    return ERR_NONE;
+}
+
+size_t cron_list_templates(char *out, size_t out_len)
+{
+    if (!out || !out_len) return 0;
+    int n = snprintf(out, out_len, "Cron Templates\n1 30s alice ls\n");
+    if (n < 0) return 0;
+    return (size_t)n >= out_len ? out_len - 1 : (size_t)n;
+}
+
+proto_err_t cron_cancel_template(uint32_t template_id,
+                                 const char *requested_by,
+                                 char *err, size_t err_len)
+{
+    (void)template_id;
+    (void)requested_by;
+    if (err && err_len) err[0] = '\0';
+    return ERR_NONE;
 }
 
 /* ================================================================== */
@@ -261,9 +332,16 @@ int main(void)
           "not owner -> MSG_ERROR");
 
     /* ---------------- logs / detach / unknown ---------------- */
-    msg_logs_req_t lr = { htonl(5), 1 };
+    S.status_ret = ERR_NONE;
+    S.status.state = JOB_RUNNING;
+    msg_logs_req_t lr = { htonl(5), 0 };
     net_send_msg(a.sv, MSG_LOGS_REQ, &lr, sizeof lr);
-    CHECK(recv_frame(a.sv, &h) == MSG_TEXT_RESP && strstr(rbuf, "not implemented"), "logs -> placeholder (Section 6)");
+    CHECK(recv_frame(a.sv, &h) == MSG_LOG_CHUNK &&
+          strstr(rbuf, "Mock job output") != NULL,
+          "logs -> retained output received");
+    CHECK(recv_frame(a.sv, &h) == MSG_TEXT_RESP &&
+          strstr(rbuf, "End of logs") != NULL,
+          "logs -> end marker received");
     net_send_msg(a.sv, MSG_LOGS_DETACH, NULL, 0);
     CHECK(quiet(a.sv, 100), "detach while not following -> no reply");
     net_send_msg(a.sv, 77, "zz", 2);

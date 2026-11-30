@@ -34,6 +34,19 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+/* Mock only the two cross-module callbacks added to worker_handler.c. */
+void log_buffer_append(uint32_t job_id, const void *data, size_t len)
+{
+    (void)job_id;
+    (void)data;
+    (void)len;
+}
+
+void client_handler_finish_follow(uint32_t job_id)
+{
+    (void)job_id;
+}
+
 static int passed, failed;
 #define CHECK(cond, name) do { if (cond) { passed++; printf("  PASS  %s\n", name); } \
                                else      { failed++; printf("  FAIL  %s\n", name); } } while (0)
