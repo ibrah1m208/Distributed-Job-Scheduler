@@ -15,11 +15,12 @@
  */
 #include "client/commands.h"
 #include "client/login.h"
+#include "client/follow.h"
 #include "common/discovery.h"
 #include "common/log.h"
 #include "common/net.h"
 #include "common/proto.h"
-/* TODO (later): #include "client/events.h", "client/follow.h" */
+#include "client/events.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -163,15 +164,18 @@ static void handle_server_msg(const msg_header_t *h, char *buf)
         return;
 
     if (h->type == MSG_EVENT) {
-        /* TEMP until events.c: print the "[Event] ..." line as-is. */
-        buf[h->len] = '\0';                 /* buf has room for len + 1 */
-        printf("%s%s", buf, (h->len > 0 && buf[h->len - 1] == '\n') ? "" : "\n");
+        events_print(buf, h->len);
+        return;
     }
-    /* TODO (follow.c): MSG_LOG_CHUNK. Anything else is ignored. */
+    if (h->type == MSG_LOG_CHUNK) {
+        follow_print_chunk(buf, h->len);
+        return;
+    }
 }
 
 int main(int argc, char **argv)
 {
+    follow_install_signal_handler();
     log_set_default_tag(CLIENT_TAG);
     signal(SIGPIPE, SIG_IGN);               /* dead scheduler must not kill us on write */
 
@@ -212,6 +216,13 @@ int main(int argc, char **argv)
     print_prompt();
     for (;;) {
         /* Wait on both: the user can type while events arrive at any time. */
+        if (follow_active() &&
+        follow_interrupt_requested()) {
+            net_send_msg(fd, MSG_LOGS_DETACH, NULL, 0);
+            follow_end();
+            printf("\n");
+            print_prompt();
+        }
         struct pollfd p[2] = {
             { .fd = STDIN_FILENO, .events = POLLIN },
             { .fd = fd,           .events = POLLIN },
@@ -275,10 +286,23 @@ int main(int argc, char **argv)
                     break;
                 }
             }
-            /* TODO (follow.c): CMD_FOLLOW -> enter follow mode.
-             *   Until then it behaves like CMD_SENT: chunks print via (a). */
+            
+            if (follow_active() &&
+                follow_interrupt_requested()) {
 
-            print_prompt();
+                if (net_send_msg(fd,
+                                MSG_LOGS_DETACH,
+                                NULL, 0) < 0) {
+                    /* Handle disconnection via existing
+                    reconnect mechanism. */
+                }
+
+                follow_end();
+
+                printf("\n");
+                print_prompt();
+            }
+
         }
     }
 
