@@ -312,7 +312,12 @@ cmd_result_t commands_handle(int fd, const char *line)
         print_help();
     else if (strcmp(argv[0], "exit") == 0 || strcmp(argv[0], "quit") == 0)
         res = CMD_QUIT;
-    /* TODO (M3/M4): "migrate", "crons", "cancel-cron" */
+    else if (strcmp(argv[0], "migrate") == 0)
+    res = cmd_migrate(fd, argc, argv);
+    else if (strcmp(argv[0], "crons") == 0)
+        res = cmd_crons(fd, argc, argv);
+    else if (strcmp(argv[0], "cancel-cron") == 0)
+        res = cmd_cancel_cron(fd, argc, argv);
     else
         printf("Unknown command: %s (type 'help')\n", argv[0]);
 
@@ -355,6 +360,56 @@ int commands_print_reply(const msg_header_t *h, char *buf)
         printf("Error: %s\n", e->msg);
         return 1;
     }
+    return 0;  /* Message not handled here */
+}
+
+static cmd_result_t cmd_migrate(
+    int fd, int argc, char **argv)
+{
+    uint32_t id;
+
+    if (argc != 2 ||
+        parse_uint(argv[1], UINT32_MAX, &id) < 0) {
+        puts("Usage: migrate <job_id>");
+        return CMD_LOCAL;
+    }
+
+    msg_job_ref_t r = { htonl(id) };
+
+    return send_req(fd, MSG_MIGRATE_REQ,
+                    &r, sizeof(r));
+}
+
+static cmd_result_t cmd_crons(
+    int fd, int argc, char **argv)
+{
+    (void)argv;
+
+    if (argc != 1) {
+        puts("Usage: crons");
+        return CMD_LOCAL;
+    }
+
+    return send_req(fd, MSG_CRONS_REQ,
+                    NULL, 0);
+}
+
+static cmd_result_t cmd_cancel_cron(
+    int fd, int argc, char **argv)
+{
+    uint32_t id;
+
+    if (argc != 2 ||
+        parse_uint(argv[1], UINT32_MAX, &id) < 0) {
+        puts("Usage: cancel-cron <template_id>");
+        return CMD_LOCAL;
+    }
+
+    msg_job_ref_t r = { htonl(id) };
+
+    return send_req(fd, MSG_CANCEL_CRON_REQ,
+                    &r, sizeof(r));
+}
 
     return 0;   /* MSG_EVENT -> events.c, MSG_LOG_CHUNK -> follow.c */
 }

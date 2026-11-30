@@ -40,6 +40,7 @@
 #define PROTO_OUT_CHUNK          4096          /* worker output chunk size */
 #define PROTO_MAX_CKPT           (64 * 1024)   /* checkpoints are "a few KB" */
 
+
 /* PDF Section 3: a username is 1..USERNAME_MAX_LEN chars of letters, digits,
  * '_', '-' and '.'. The ONE copy of this rule: the client checks it before
  * sending, the scheduler checks it again on MSG_HELLO_CLIENT. */
@@ -112,7 +113,11 @@ typedef enum {
     MSG_TEXT_RESP         = 17,  /* sched  -> client: preformatted text reply */
     MSG_EVENT             = 18,  /* sched  -> client: "[Event] ..." line      */
     MSG_LOG_CHUNK         = 19,  /* sched  -> client: raw job output bytes    */
-    /* TODO (M3/M4): MSG_MIGRATE_REQ, MSG_CRONS_REQ, MSG_CANCEL_CRON_REQ */
+    
+    /* Advanced client requests */
+    MSG_MIGRATE_REQ       = 20,
+    MSG_CRONS_REQ         = 21,
+    MSG_CANCEL_CRON_REQ   = 22,
 
     /* --- Worker <-> scheduler: core --- */
     MSG_HEARTBEAT         = 30,  /* worker -> sched : msg_heartbeat_t + telemetry */
