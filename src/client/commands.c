@@ -16,6 +16,16 @@
 
 #define MAX_ARGS 32
 
+/* Advanced command handlers */
+static cmd_result_t cmd_migrate(
+    int fd, int argc, char **argv);
+
+static cmd_result_t cmd_crons(
+    int fd, int argc, char **argv);
+
+static cmd_result_t cmd_cancel_cron(
+    int fd, int argc, char **argv);
+
 /* ================================================================== */
 /* Helpers                                                             */
 /* ================================================================== */
@@ -153,6 +163,11 @@ static cmd_result_t cmd_submit(int fd, int argc, char **argv)
 
     /* --- Flags --- */
     uint32_t cores = 0, ram = 0, time_sec = 0, prio = 0, gpus = 0;
+    uint32_t group_id = 0;
+    uint32_t cron_every_sec = 0;
+    uint32_t preemptible = 0;
+    uint32_t depends_count = 0;
+    uint32_t depends_on_ids[MAX_DEPS] = {0};
     int seen_cores = 0, seen_ram = 0, seen_time = 0, seen_prio = 0, seen_gpu = 0;
 
     for (int i = 2; i < argc; i++) {
@@ -215,7 +230,14 @@ static cmd_result_t cmd_submit(int fd, int argc, char **argv)
     m.time_sec = htonl(time_sec);
     m.prio     = htonl(prio);
     m.gpus     = htonl(gpus);
+    m.group_id = htonl(group_id);
+    m.preemptible = htonl(preemptible);
+    m.cron_every_sec = htonl(cron_every_sec);
+    m.depends_count = htonl(depends_count);
 
+    for (uint32_t i = 0; i < depends_count; i++)
+        m.depends_on_ids[i] =
+            htonl(depends_on_ids[i]);
     /* Reply: MSG_SUBMIT_RESP, printed by commands_print_reply. */
     return send_req(fd, MSG_SUBMIT, &m, sizeof m);
 }
@@ -409,7 +431,4 @@ static cmd_result_t cmd_cancel_cron(
 
     return send_req(fd, MSG_CANCEL_CRON_REQ,
                     &r, sizeof(r));
-}
-
-    return 0;   /* MSG_EVENT -> events.c, MSG_LOG_CHUNK -> follow.c */
 }

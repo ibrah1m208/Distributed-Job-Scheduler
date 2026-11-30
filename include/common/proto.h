@@ -40,6 +40,9 @@
 #define PROTO_OUT_CHUNK          4096          /* worker output chunk size */
 #define PROTO_MAX_CKPT           (64 * 1024)   /* checkpoints are "a few KB" */
 
+#ifndef MAX_DEPS
+#define MAX_DEPS 32
+#endif
 
 /* PDF Section 3: a username is 1..USERNAME_MAX_LEN chars of letters, digits,
  * '_', '-' and '.'. The ONE copy of this rule: the client checks it before
@@ -195,7 +198,13 @@ typedef struct __attribute__((packed)) {
     uint32_t time_sec;
     uint32_t prio;       /* 1..JOB_PRIO_MAX */
     uint32_t gpus;
-    /* TODO (M3): depends_on, group, preemptible, every */
+    
+    uint32_t group_id;
+    uint32_t preemptible;
+    uint32_t cron_every_sec;
+    uint32_t depends_count;
+    uint32_t depends_on_ids[MAX_DEPS];
+
 } msg_submit_t;
 
 typedef struct __attribute__((packed)) {

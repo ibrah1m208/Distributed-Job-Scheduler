@@ -223,10 +223,19 @@ int main(int argc, char **argv)
             printf("\n");
             print_prompt();
         }
+        
         struct pollfd p[2] = {
-            { .fd = STDIN_FILENO, .events = POLLIN },
-            { .fd = fd,           .events = POLLIN },
+            {
+                .fd = follow_active()
+                    ? -1 : STDIN_FILENO,
+                .events = POLLIN
+            },
+            {
+                .fd = fd,
+                .events = POLLIN
+            },
         };
+
         if (poll(p, 2, -1) < 0) {
             if (errno == EINTR) continue;
             break;
@@ -237,7 +246,8 @@ int main(int argc, char **argv)
             msg_header_t h;
             int r = net_recv_msg(fd, &h, buf, PROTO_MAX_PAYLOAD);
 
-            printf("\r\033[K");             /* erase the half-typed prompt line */
+            if (!follow_active())
+            printf("\r\033[K");          /* erase the half-typed prompt line */
 
             if (r <= 0) {                   /* closed or garbage */
                 close(fd);
@@ -251,7 +261,9 @@ int main(int argc, char **argv)
             }
 
             handle_server_msg(&h, buf);
-            print_prompt();                 /* redraw */
+
+            if (!follow_active())
+                print_prompt();                /* redraw */
         }
 
         /* b) User typed a line. */
@@ -273,10 +285,21 @@ int main(int argc, char **argv)
 
             /* Only SENDS the request; the reply arrives in (a),
              * so events are never missed while waiting. */
+            
             cmd_result_t res = commands_handle(fd, line);
 
-            if (res == CMD_QUIT)            /* "exit" / "quit" */
+            if (res == CMD_QUIT)
                 break;
+
+            if (res == CMD_FOLLOW) {
+                unsigned int job_id = 0;
+
+                if (sscanf(line, "logs %u -f", &job_id) == 1 &&
+                    job_id > 0) {
+                    follow_begin((uint32_t)job_id);
+                }
+            }
+
 
             if (res == CMD_CONN_ERR) {      /* send failed: connection is gone */
                 close(fd);
@@ -287,21 +310,6 @@ int main(int argc, char **argv)
                 }
             }
             
-            if (follow_active() &&
-                follow_interrupt_requested()) {
-
-                if (net_send_msg(fd,
-                                MSG_LOGS_DETACH,
-                                NULL, 0) < 0) {
-                    /* Handle disconnection via existing
-                    reconnect mechanism. */
-                }
-
-                follow_end();
-
-                printf("\n");
-                print_prompt();
-            }
 
         }
     }

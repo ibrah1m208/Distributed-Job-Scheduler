@@ -6,6 +6,8 @@
 #include "scheduler/sched_policy.h"
 #include "scheduler/worker_table.h"
 #include "scheduler/log_buffer.h"
+#include "scheduler/cron.h"
+#include "scheduler/checkpoint_store.h"
 #include "common/log.h"
 #include "common/net.h" 
 
@@ -238,6 +240,18 @@ static int on_submit(client_slot_t *c, const msg_header_t *h, const char *buf)
     spec.prio     = prio;
     spec.gpus     = gpus;
 
+    spec.group_id = ntohl(m.group_id);
+    spec.preemptible = ntohl(m.preemptible) != 0;
+    spec.cron_every_sec = ntohl(m.cron_every_sec);
+    spec.depends_count = ntohl(m.depends_count);
+
+    if (spec.depends_count > MAX_DEPS)
+        return submit_reply(c, ERR_BAD_REQUEST,
+                            0, "Too many dependencies");
+
+    for (uint32_t i = 0; i < spec.depends_count; i++)
+        spec.depends_on_ids[i] =
+            ntohl(m.depends_on_ids[i]);
     /* Member 3: queue-full, PATH-vs-file detection, SHA-1, binary_size.
      * Never blocks: a full queue comes back as ERR_QUEUE_FULL (Section 4A). */
     uint32_t id = 0;
@@ -365,50 +379,74 @@ static int on_cancel(client_slot_t *c, const msg_header_t *h, const char *buf)
     return send_error(c, e, "Cannot cancel Job %u", (unsigned)id);
 }
 
-/* `logs <id> [-f]` (Section 6 — later). */
-static int on_logs(client_slot_t *c, const msg_header_t *h, const char *buf)
+
+/* logs <job_id> [-f] */
+static int on_logs(client_slot_t *c,
+                   const msg_header_t *h,
+                   const char *buf)
 {
-    
-    /*
-    * Integration outline for on_logs().
-    * Use existing send locks when sending replies.
-    */
+    if (h->len != sizeof(msg_logs_req_t))
+        return send_error(c, ERR_BAD_REQUEST,
+                          "Invalid logs request");
 
     msg_logs_req_t req;
-    memcpy(&req, buf, sizeof(req));
+    memcpy(&req, buf, sizeof req);
 
     uint32_t job_id = ntohl(req.job_id);
     int follow = req.follow != 0;
 
-    /* Verify job exists. */
     job_status_t status;
-    if (job_table_get_status(job_id, &status)
-            != ERR_NONE) {
-        return send_error(c, ERR_NO_SUCH_JOB,
-                        "Job %u not found", job_id);
-    }
 
-    /* Replay retained output in bounded chunks. */
+    proto_err_t err =
+        job_table_get_status(job_id, &status);
+
+    if (err != ERR_NONE)
+        return send_error(c, err,
+                          "Job %u not found",
+                          (unsigned)job_id);
+
     unsigned char snapshot[LOG_BUFFER_BYTES];
 
-    size_t total = log_buffer_snapshot(
-        job_id, snapshot, sizeof(snapshot));
+    size_t total =
+        log_buffer_snapshot(job_id,
+                            snapshot,
+                            sizeof snapshot);
 
-    for (size_t off = 0; off < total; ) {
-        uint32_t n = (total - off > PROTO_OUT_CHUNK)
+    for (size_t off = 0; off < total;) {
+        uint32_t n =
+            (total - off > PROTO_OUT_CHUNK)
             ? PROTO_OUT_CHUNK
             : (uint32_t)(total - off);
 
-        /* Send through the existing per-client
-        synchronized send helper. */
-        /* send_log_chunk(c, snapshot + off, n); */
+        if (client_send(c, MSG_LOG_CHUNK,
+                        snapshot + off, n) < 0)
+            return -1;
 
         off += n;
-}
+    }
 
-/* If follow requested, register the subscriber.
-   Otherwise send an end-of-logs response. */
+    if (follow) {
+        /* Finished jobs do not need a subscription. */
+        if (status.state == JOB_COMPLETED ||
+            status.state == JOB_FAILED ||
+            status.state == JOB_CANCELLED ||
+            status.state == JOB_FAILED_PERMANENT) {
+            return send_text(c,
+                "-- Job already finished --");
+        }
 
+        pthread_mutex_lock(&g_reg_lock);
+        c->following_job = job_id;
+        pthread_mutex_unlock(&g_reg_lock);
+
+        log_line(NULL,
+                 "Client '%s' following Job %u logs",
+                 c->user, (unsigned)job_id);
+    } else {
+        return send_text(c, "-- End of logs --");
+    }
+
+    return 0;
 }
 
 static int on_logs_detach(client_slot_t *c, const msg_header_t *h)
@@ -426,6 +464,83 @@ static int on_logs_detach(client_slot_t *c, const msg_header_t *h)
     return 0;
 }
 
+
+/* migrate <job_id> */
+static int on_migrate(client_slot_t *c,
+                      const msg_header_t *h,
+                      const char *buf)
+{
+    uint32_t job_id;
+
+    if (read_job_ref(h, buf, &job_id) < 0)
+        return send_error(c, ERR_BAD_REQUEST,
+                          "Invalid migrate request");
+
+    char msg[REASON_MAX_LEN] = "";
+
+    proto_err_t err =
+        checkpoint_store_migrate(
+            job_id, c->user,
+            msg, sizeof msg);
+
+    if (err != ERR_NONE)
+        return send_error(c, err,
+                          "%s", msg);
+
+    sched_policy_kick();
+    return send_text(c, msg);
+}
+
+/* crons */
+static int on_crons(client_slot_t *c,
+                    const msg_header_t *h)
+{
+    if (h->len != 0)
+        return send_error(c, ERR_BAD_REQUEST,
+                          "Invalid crons request");
+
+    char text[CLIENT_TEXT_MAX];
+
+    cron_list_templates(text, sizeof text);
+
+    return send_text(c, text);
+}
+
+/* cancel-cron <template_id> */
+static int on_cancel_cron(client_slot_t *c,
+                          const msg_header_t *h,
+                          const char *buf)
+{
+    uint32_t template_id;
+
+    if (read_job_ref(h, buf,
+                     &template_id) < 0)
+        return send_error(c, ERR_BAD_REQUEST,
+                          "Invalid cancel-cron request");
+
+    char err_msg[REASON_MAX_LEN] = "";
+
+    proto_err_t err =
+        cron_cancel_template(
+            template_id,
+            c->user,
+            err_msg,
+            sizeof err_msg);
+
+    if (err != ERR_NONE)
+        return send_error(c, err,
+                          "%s", err_msg);
+
+    char reply[128];
+
+    snprintf(reply, sizeof reply,
+             "Cron template %u cancelled",
+             (unsigned)template_id);
+
+    return send_text(c, reply);
+}
+
+
 /* Route one request. Returns 0 to keep going, -1 to drop the client
  * (send failed = it's gone). Malformed requests get an error reply, not a drop. */
 static int handle_request(client_slot_t *c, const msg_header_t *h, const char *buf)
@@ -437,7 +552,12 @@ static int handle_request(client_slot_t *c, const msg_header_t *h, const char *b
     else if (h->type == MSG_CANCEL_REQ)  rc = on_cancel(c, h, buf);
     else if (h->type == MSG_LOGS_REQ)    rc = on_logs(c, h, buf);
     else if (h->type == MSG_LOGS_DETACH) rc = on_logs_detach(c, h);
-    /* TODO (M3/M4): migrate, crons, cancel-cron */
+    else if (h->type == MSG_MIGRATE_REQ)
+    rc = on_migrate(c, h, buf);
+    else if (h->type == MSG_CRONS_REQ)
+        rc = on_crons(c, h);
+    else if (h->type == MSG_CANCEL_CRON_REQ)
+        rc = on_cancel_cron(c, h, buf);
     else
         rc = send_error(c, ERR_BAD_REQUEST, "Unknown request type %u", (unsigned)h->type);
 
