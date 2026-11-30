@@ -171,6 +171,18 @@ static void handle_server_msg(const msg_header_t *h, char *buf)
         follow_print_chunk(buf, h->len);
         return;
     }
+
+    if (h->type == MSG_LOG_FOLLOW_END) {
+        follow_end();
+        printf("\n-- Log following ended --\n");
+        return;
+    }
+
+    if (h->type == MSG_LOG_FOLLOW_END) {
+        follow_end();
+        printf("\n-- Log following ended --\n");
+        return;
+    }
 }
 
 int main(int argc, char **argv)
@@ -292,12 +304,7 @@ int main(int argc, char **argv)
                 break;
 
             if (res == CMD_FOLLOW) {
-                unsigned int job_id = 0;
-
-                if (sscanf(line, "logs %u -f", &job_id) == 1 &&
-                    job_id > 0) {
-                    follow_begin((uint32_t)job_id);
-                }
+                follow_begin(commands_last_follow_job());
             }
 
 

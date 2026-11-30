@@ -8,6 +8,7 @@
 #include "scheduler/log_buffer.h"
 #include "scheduler/cron.h"
 #include "scheduler/checkpoint_store.h"
+#include "scheduler/dependencies.h"
 #include "common/log.h"
 #include "common/net.h" 
 
@@ -243,20 +244,62 @@ static int on_submit(client_slot_t *c, const msg_header_t *h, const char *buf)
     spec.group_id = ntohl(m.group_id);
     spec.preemptible = ntohl(m.preemptible) != 0;
     spec.cron_every_sec = ntohl(m.cron_every_sec);
-    spec.depends_count = ntohl(m.depends_count);
+    
+m.depends_expr[sizeof m.depends_expr - 1] = '\0';
 
-    if (spec.depends_count > MAX_DEPS)
-        return submit_reply(c, ERR_BAD_REQUEST,
-                            0, "Too many dependencies");
+if (spec.cron_every_sec > 0 &&
+    m.depends_expr[0] != '\0') {
+    return submit_reply(
+        c, ERR_BAD_REQUEST, 0,
+        "Cannot combine -every with -depends-on");
+}
 
-    for (uint32_t i = 0; i < spec.depends_count; i++)
-        spec.depends_on_ids[i] =
-            ntohl(m.depends_on_ids[i]);
+char dep_error[REASON_MAX_LEN] = "";
+
+proto_err_t dep_result = dependencies_parse(
+    m.depends_expr,
+    spec.depends_on_ids,
+    MAX_DEPS,
+    &spec.depends_count,
+    dep_error,
+    sizeof dep_error);
+
+if (dep_result != ERR_NONE) {
+    return submit_reply(
+        c, dep_result, 0, dep_error);
+}
+
     /* Member 3: queue-full, PATH-vs-file detection, SHA-1, binary_size.
      * Never blocks: a full queue comes back as ERR_QUEUE_FULL (Section 4A). */
     uint32_t id = 0;
     job_state_t st = JOB_QUEUED;
     char err[REASON_MAX_LEN] = "";
+
+    if (spec.cron_every_sec > 0) {
+        uint32_t template_id = 0;
+        char cron_error[REASON_MAX_LEN] = "";
+
+        proto_err_t cron_err = cron_add_template(
+            &spec,
+            c->user,
+            &template_id,
+            cron_error,
+            sizeof cron_error);
+
+        if (cron_err != ERR_NONE) {
+            return submit_reply(
+                c, cron_err, 0, cron_error);
+        }
+
+        char reply[128];
+        snprintf(reply, sizeof reply,
+                "[Client] Cron template ID assigned: %u",
+                (unsigned)template_id);
+
+        sched_policy_kick();
+        return send_text(c, reply);
+    }
+
     proto_err_t e = job_table_submit(&spec, c->user, &id, &st, err, sizeof err);
 
     if (e == ERR_NONE) {
@@ -431,8 +474,8 @@ static int on_logs(client_slot_t *c,
             status.state == JOB_FAILED ||
             status.state == JOB_CANCELLED ||
             status.state == JOB_FAILED_PERMANENT) {
-            return send_text(c,
-                "-- Job already finished --");
+            return client_send(c, MSG_LOG_FOLLOW_END,
+                   NULL, 0);
         }
 
         pthread_mutex_lock(&g_reg_lock);
@@ -700,4 +743,32 @@ void client_handler_send_log_chunk(uint32_t job_id, const void *data, uint32_t l
     if (job_id == 0 || !data || len == 0)
         return;
     fan_out(match_following, &job_id, MSG_LOG_CHUNK, data, len);
+}
+
+
+void client_handler_finish_follow(uint32_t job_id)
+{
+    for (size_t i = 0; i < MAX_CLIENTS; i++) {
+        client_slot_t *c = &g_clients[i];
+
+        pthread_mutex_lock(&g_reg_lock);
+
+        bool match = c->in_use &&
+                     c->following_job == job_id;
+
+        if (match) {
+            c->following_job = 0;
+            pthread_mutex_lock(&c->send_mtx);
+        }
+
+        pthread_mutex_unlock(&g_reg_lock);
+
+        if (!match)
+            continue;
+
+        locked_send(c, MSG_LOG_FOLLOW_END,
+                    NULL, 0);
+
+        pthread_mutex_unlock(&c->send_mtx);
+    }
 }

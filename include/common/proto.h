@@ -121,6 +121,7 @@ typedef enum {
     MSG_MIGRATE_REQ       = 20,
     MSG_CRONS_REQ         = 21,
     MSG_CANCEL_CRON_REQ   = 22,
+    MSG_LOG_FOLLOW_END    = 23,
 
     /* --- Worker <-> scheduler: core --- */
     MSG_HEARTBEAT         = 30,  /* worker -> sched : msg_heartbeat_t + telemetry */
@@ -202,8 +203,7 @@ typedef struct __attribute__((packed)) {
     uint32_t group_id;
     uint32_t preemptible;
     uint32_t cron_every_sec;
-    uint32_t depends_count;
-    uint32_t depends_on_ids[MAX_DEPS];
+    char depends_expr[512];
 
 } msg_submit_t;
 
@@ -336,5 +336,7 @@ static inline const char *worker_state_str(worker_state_t s)
     }
     return "UNKNOWN";
 }
+
+void client_handler_finish_follow(uint32_t job_id);
 
 #endif /* COMMON_PROTO_H */

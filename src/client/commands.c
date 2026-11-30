@@ -26,6 +26,12 @@ static cmd_result_t cmd_crons(
 static cmd_result_t cmd_cancel_cron(
     int fd, int argc, char **argv);
 
+static uint32_t last_follow_job = 0;
+
+uint32_t commands_last_follow_job(void)
+{
+    return last_follow_job;
+}
 /* ================================================================== */
 /* Helpers                                                             */
 /* ================================================================== */
@@ -166,12 +172,25 @@ static cmd_result_t cmd_submit(int fd, int argc, char **argv)
     uint32_t group_id = 0;
     uint32_t cron_every_sec = 0;
     uint32_t preemptible = 0;
-    uint32_t depends_count = 0;
-    uint32_t depends_on_ids[MAX_DEPS] = {0};
+    char depends_expr[512] = "";
     int seen_cores = 0, seen_ram = 0, seen_time = 0, seen_prio = 0, seen_gpu = 0;
+    int seen_group = 0;
+    int seen_every = 0;
+    int seen_preemptible = 0;
+    int seen_depends = 0;
 
+    
     for (int i = 2; i < argc; i++) {
         const char *flag = argv[i];
+
+        if (strcmp(flag, "-preemptible") == 0) {
+            if (seen_preemptible++) {
+                puts("Duplicate -preemptible flag");
+                return CMD_LOCAL;
+            }
+            preemptible = 1;
+            continue;
+        }
 
         if (i + 1 >= argc) {
             printf("Missing value for %s\n", flag);
@@ -197,6 +216,25 @@ static cmd_result_t cmd_submit(int fd, int argc, char **argv)
             bad = parse_uint0(val, UINT32_MAX, &gpus) < 0;   /* 0 GPUs is allowed */
         }
         /* TODO (M3): -depends-on, -group, -preemptible, -every */
+        else if (strcmp(flag, "-group") == 0) {
+            dup = group_id != 0;
+            bad = parse_uint(val, UINT32_MAX, &group_id) < 0;
+        }
+        else if (strcmp(flag, "-every") == 0) {
+            dup = cron_every_sec != 0;
+            bad = parse_uint(val, UINT32_MAX,
+                            &cron_every_sec) < 0;
+        }
+
+        else if (strcmp(flag, "-depends-on") == 0) {
+            dup = seen_depends++;
+
+            bad = strlen(val) >= sizeof depends_expr;
+
+            if (!bad)
+                snprintf(depends_expr, sizeof depends_expr,
+                        "%s", val);
+        }
         else {
             printf("Unknown option: %s\n%s\n", flag, USAGE_SUBMIT);
             return CMD_LOCAL;
@@ -222,6 +260,10 @@ static cmd_result_t cmd_submit(int fd, int argc, char **argv)
     /* Whether any worker can fit the job is the scheduler's call (Section 4B). */
 
     /* --- Payload, network byte order --- */
+    if (seen_every && seen_depends) {
+        puts("Cannot combine -every with -depends-on");
+        return CMD_LOCAL;
+    }
     msg_submit_t m;
     memset(&m, 0, sizeof m);                     /* zero padding on the wire */
     memcpy(m.binary, path, strlen(path) + 1);   /* fits (checked above); rest stays zero */
@@ -233,11 +275,9 @@ static cmd_result_t cmd_submit(int fd, int argc, char **argv)
     m.group_id = htonl(group_id);
     m.preemptible = htonl(preemptible);
     m.cron_every_sec = htonl(cron_every_sec);
-    m.depends_count = htonl(depends_count);
-
-    for (uint32_t i = 0; i < depends_count; i++)
-        m.depends_on_ids[i] =
-            htonl(depends_on_ids[i]);
+    snprintf(m.depends_expr,
+         sizeof m.depends_expr,
+         "%s", depends_expr);
     /* Reply: MSG_SUBMIT_RESP, printed by commands_print_reply. */
     return send_req(fd, MSG_SUBMIT, &m, sizeof m);
 }
@@ -272,8 +312,10 @@ static cmd_result_t cmd_logs(int fd, int argc, char **argv)
     cmd_result_t res = send_req(fd, MSG_LOGS_REQ, &r, sizeof r);
 
     /* Output arrives as MSG_LOG_CHUNK; follow mode + Ctrl+C detach = follow.c. */
-    if (res == CMD_SENT && follow)
+    if (res == CMD_SENT && follow) {
+        last_follow_job = id;
         return CMD_FOLLOW;
+    }
     return res;
 }
 

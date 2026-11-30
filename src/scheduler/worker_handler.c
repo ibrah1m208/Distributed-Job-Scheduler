@@ -9,6 +9,7 @@
 #include "scheduler/sched_policy.h"
 #include "scheduler/worker_table.h"
 #include "scheduler/log_buffer.h"
+#include "scheduler/client_handler.h"
 #include "common/log.h"
 #include "common/net.h"
 #include "common/util.h"     /* util_hton64 / util_ntoh64 (Member 1) */
@@ -125,6 +126,7 @@ static int on_job_finished(uint32_t wid, const msg_header_t *h, const char *buf)
     /* Member 3 releases the worker's resources, logs the change, sends the [Event]. */
     job_table_on_finished(ntohl(f.job_id), (int32_t)ntohl((uint32_t)f.exit_code),
                           (int32_t)ntohl((uint32_t)f.term_signal), reason);
+    client_handler_finish_follow(ntohl(f.job_id));
     sched_policy_kick();                     /* freed resources: try queued jobs */
     return 0;
 }

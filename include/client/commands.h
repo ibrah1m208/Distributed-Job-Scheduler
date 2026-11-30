@@ -42,4 +42,6 @@ cmd_result_t commands_handle(int fd, const char *line);
  * MSG_LOG_CHUNK belong to events.c / follow.c). */
 int commands_print_reply(const msg_header_t *h, char *buf);
 
+uint32_t commands_last_follow_job(void);
+
 #endif /* CLIENT_COMMANDS_H */
