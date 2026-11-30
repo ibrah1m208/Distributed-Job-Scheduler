@@ -115,13 +115,11 @@ typedef enum {
     MSG_LOGS_DETACH       = 16,  /* client -> sched : (empty) Ctrl+C in -f   */
     MSG_TEXT_RESP         = 17,  /* sched  -> client: preformatted text reply */
     MSG_EVENT             = 18,  /* sched  -> client: "[Event] ..." line      */
-    MSG_LOG_CHUNK         = 19,  /* sched  -> client: raw job output bytes    */
-    
-    /* Advanced client requests */
-    MSG_MIGRATE_REQ       = 20,
-    MSG_CRONS_REQ         = 21,
-    MSG_CANCEL_CRON_REQ   = 22,
-    MSG_LOG_FOLLOW_END    = 23,
+    MSG_LOG_CHUNK         = 19,  /* sched  -> client: raw job output bytes (logs -f) */
+    MSG_MIGRATE_REQ       = 20,  /* client -> sched : msg_job_ref_t (Section 14) */
+    MSG_CRONS_REQ         = 21,  /* client -> sched : (empty)       (Section 12) */
+    MSG_CANCEL_CRON_REQ   = 22,  /* client -> sched : msg_job_ref_t, job_id = template id */
+    MSG_LOG_FOLLOW_END    = 23,  /* sched  -> client: msg_job_ref_t, followed job ended */
 
     /* --- Worker <-> scheduler: core --- */
     MSG_HEARTBEAT         = 30,  /* worker -> sched : msg_heartbeat_t + telemetry */
@@ -200,16 +198,16 @@ typedef struct __attribute__((packed)) {
     uint32_t prio;       /* 1..JOB_PRIO_MAX */
     uint32_t gpus;
     
-    uint32_t group_id;
-    uint32_t preemptible;
-    uint32_t cron_every_sec;
-    char depends_expr[512];
-
+    uint32_t group_id;       /* -group <id>, 0 = none      (Section 8)  */
+    uint32_t preemptible;    /* -preemptible, 0 / 1        (Section 10) */
+    uint32_t cron_every_sec; /* -every <sec>, 0 = one-off  (Section 12) */
+    char     depends_expr[512]; /* -depends-on "1,2,g3", "" = none (Section 8) */
 } msg_submit_t;
 
 typedef struct __attribute__((packed)) {
     int32_t  status;     /* 0 = OK, else error code (e.g. QUEUE_FULL) */
     uint32_t job_id;
+    char     note[REASON_MAX_LEN];  /* optional detail, e.g. "WAITING on Job 1" */
 } msg_submit_resp_t;
 
 typedef struct __attribute__((packed)) {
@@ -336,7 +334,5 @@ static inline const char *worker_state_str(worker_state_t s)
     }
     return "UNKNOWN";
 }
-
-void client_handler_finish_follow(uint32_t job_id);
 
 #endif /* COMMON_PROTO_H */
