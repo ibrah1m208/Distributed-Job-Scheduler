@@ -5,9 +5,11 @@
 #include "common/net.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 int login_username_valid(const char *name)
 {
@@ -15,31 +17,52 @@ int login_username_valid(const char *name)
     return proto_username_valid(name);
 }
 
+/* Read one line from stdin with read(), one byte at a time, so nothing after the '\n'
+ * is consumed: main.c's poll() loop reads the rest of stdin itself. Over-long input is
+ * read to the end of the line and reported as too long. Returns length, or -1 on EOF. */
+static ssize_t read_line_raw(char *out, size_t cap, int *too_long)
+{
+    size_t n = 0;
+    *too_long = 0;
+    for (;;) {
+        char ch;
+        ssize_t r = read(STDIN_FILENO, &ch, 1);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            return n > 0 ? (ssize_t)n : -1;  /* EOF: a last unterminated line still counts */
+        if (ch == '\n')
+            break;
+        if (n + 1 < cap)
+            out[n++] = ch;
+        else
+            *too_long = 1;
+    }
+    out[n] = '\0';
+    return (ssize_t)n;
+}
+
 int login_prompt_username(char *out, size_t out_len)
 {
-    char  *line = NULL;     /* getline allocates/grows this as needed */
-    size_t cap  = 0;
+    char line[256];
 
     for (;;) {
         printf("Username: ");
         fflush(stdout);                     /* no '\n', so flush to show the prompt */
 
-        /* getline reads the whole line whatever its length, so nothing is
-         * left over in stdin to become the next "input". */
-        ssize_t n = getline(&line, &cap, stdin);
+        int too_long;
+        ssize_t n = read_line_raw(line, sizeof line, &too_long);
         if (n < 0) {
             printf("\n");                   /* Ctrl+D: keep the shell prompt on its own line */
-            free(line);
             return -1;
         }
 
-        /* Strip trailing '\n' and '\r' (input pasted from Windows / some terminals). */
-        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+        /* Strip trailing '\r' (input pasted from Windows / some terminals). */
+        while (n > 0 && line[n - 1] == '\r')
             line[--n] = '\0';
 
-        if (login_username_valid(line)) {
+        if (!too_long && login_username_valid(line)) {
             snprintf(out, out_len, "%s", line);
-            free(line);
             return 0;
         }
         printf("Invalid username (1-%d chars: letters, digits, _ - .)\n", USERNAME_MAX_LEN);
