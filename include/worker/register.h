@@ -29,7 +29,7 @@ void wlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* Clamp cores/RAM to the machine, warning on each clamp. */
 void register_clamp_resources(worker_ctx_t *w);
-/* UDP discovery (TODO: net.h has no discovery helper yet), then CLI fallback. -1 if neither works (error already printed). */
+/* UDP discovery (common/discovery.h), then the CLI fallback. -1 if neither works (error already printed). */
 int  register_find_scheduler(worker_ctx_t *w);
 /* find + connect + REGISTER handshake; sets id, sock, conn_up. 0 / -1. */
 int  register_with_scheduler(worker_ctx_t *w);
