@@ -432,8 +432,9 @@ size_t worker_table_format_nodes(char *buf, size_t len)
 
     for (size_t i = 0; i < n; i++) {
         const worker_info_t *x = &w[i];
-        const char *status = (x->draining && x->state != WORKER_DEAD)
-                             ? "DRAINING" : worker_state_str(x->state);
+        /* A drained worker that left is not a failure (Section 9): show it as DRAINED. */
+        const char *status = !x->draining             ? worker_state_str(x->state)
+                           : x->state == WORKER_DEAD ? "DRAINED" : "DRAINING";
 
         if (append(buf, len, &off,
                    "%-6u %-10s %4u / %-4u          %6u / %-6u      %3u / %-3u          %u\n",
