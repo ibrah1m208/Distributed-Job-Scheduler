@@ -1,4 +1,6 @@
-
+/*
+ * log_buffer.c - see log_buffer.h
+ */
 #include "scheduler/log_buffer.h"
 #include "scheduler/client_handler.h"
 
@@ -7,135 +9,122 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* One ring buffer per job: `used` bytes starting at `start` (wrapping). */
 typedef struct log_entry {
-    uint32_t job_id;
-    unsigned char data[LOG_BUFFER_BYTES];
-    size_t start;
-    size_t used;
+    uint32_t          job_id;
+    unsigned char     data[LOG_BUFFER_BYTES];
+    size_t            start;
+    size_t            used;
     struct log_entry *next;
 } log_entry_t;
 
-static log_entry_t *head = NULL;
-static pthread_mutex_t lock =
-    PTHREAD_MUTEX_INITIALIZER;
+static log_entry_t    *g_head = NULL;
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 int log_buffer_init(void)
 {
     return 0;
 }
 
-static log_entry_t *find_or_create(uint32_t id)
+/* Caller holds g_lock. */
+static log_entry_t *find_locked(uint32_t id)
 {
-    for (log_entry_t *p = head; p; p = p->next)
+    for (log_entry_t *p = g_head; p; p = p->next)
         if (p->job_id == id)
             return p;
+    return NULL;
+}
 
-    log_entry_t *p = calloc(1, sizeof(*p));
+/* Caller holds g_lock. NULL on out of memory. */
+static log_entry_t *find_or_create_locked(uint32_t id)
+{
+    log_entry_t *p = find_locked(id);
+    if (p)
+        return p;
+
+    p = calloc(1, sizeof *p);
     if (!p)
         return NULL;
-
     p->job_id = id;
-    p->next = head;
-    head = p;
+    p->next   = g_head;
+    g_head    = p;
     return p;
 }
 
-void log_buffer_append(uint32_t id,
-                       const void *data,
-                       size_t len)
+/* Copy the newest min(used, capacity) bytes, oldest first. Caller holds g_lock. */
+static size_t snapshot_locked(uint32_t id, void *dst, size_t capacity)
+{
+    log_entry_t *e = find_locked(id);
+    if (!e || !dst || capacity == 0)
+        return 0;
+
+    size_t n      = e->used < capacity ? e->used : capacity;
+    size_t offset = e->used - n;
+    for (size_t i = 0; i < n; i++)
+        ((unsigned char *)dst)[i] = e->data[(e->start + offset + i) % LOG_BUFFER_BYTES];
+    return n;
+}
+
+void log_buffer_append(uint32_t id, const void *data, size_t len)
 {
     if (!id || !data || !len)
         return;
 
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&g_lock);
 
-    log_entry_t *e = find_or_create(id);
-
+    log_entry_t *e = find_or_create_locked(id);
     if (e) {
         const unsigned char *bytes = data;
-
         for (size_t i = 0; i < len; i++) {
             if (e->used < LOG_BUFFER_BYTES) {
-                size_t pos =
-                    (e->start + e->used) %
-                    LOG_BUFFER_BYTES;
-                e->data[pos] = bytes[i];
+                e->data[(e->start + e->used) % LOG_BUFFER_BYTES] = bytes[i];
                 e->used++;
-            } else {
+            } else {                                  /* full: overwrite the oldest byte */
                 e->data[e->start] = bytes[i];
-                e->start =
-                    (e->start + 1) %
-                    LOG_BUFFER_BYTES;
+                e->start = (e->start + 1) % LOG_BUFFER_BYTES;
             }
         }
     }
 
-    pthread_mutex_unlock(&lock);
-
-    /* Never hold buffer lock during network I/O. */
-    if (e) {
-        const unsigned char *bytes = data;
-        while (len) {
-            uint32_t n = len > PROTO_OUT_CHUNK
-                       ? PROTO_OUT_CHUNK
-                       : (uint32_t)len;
-
-            client_handler_send_log_chunk(
-                id, bytes, n);
-
-            bytes += n;
-            len -= n;
-        }
+    /* Fan out under the lock (see log_buffer.h): keeps followers in order with their
+     * snapshot. A stuck client is bounded by the client send timeout. */
+    const unsigned char *bytes = data;
+    while (len) {
+        uint32_t n = len > PROTO_OUT_CHUNK ? PROTO_OUT_CHUNK : (uint32_t)len;
+        client_handler_send_log_chunk(id, bytes, n);
+        bytes += n;
+        len   -= n;
     }
+
+    pthread_mutex_unlock(&g_lock);
 }
 
-size_t log_buffer_snapshot(uint32_t id,
-                           void *dst,
-                           size_t capacity)
+size_t log_buffer_snapshot(uint32_t id, void *dst, size_t capacity)
 {
-    if (!dst || !capacity)
-        return 0;
+    pthread_mutex_lock(&g_lock);
+    size_t n = snapshot_locked(id, dst, capacity);
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
 
-    pthread_mutex_lock(&lock);
-
-    log_entry_t *e = NULL;
-    for (log_entry_t *p = head; p; p = p->next) {
-        if (p->job_id == id) {
-            e = p;
-            break;
-        }
-    }
-
-    size_t n = 0;
-    if (e) {
-        n = e->used < capacity
-          ? e->used : capacity;
-
-        /* Keep the newest n bytes. */
-        size_t offset = e->used - n;
-
-        for (size_t i = 0; i < n; i++) {
-            size_t pos =
-                (e->start + offset + i) %
-                LOG_BUFFER_BYTES;
-            ((unsigned char *)dst)[i] =
-                e->data[pos];
-        }
-    }
-
-    pthread_mutex_unlock(&lock);
+size_t log_buffer_attach(uint32_t id, void *dst, size_t capacity,
+                         void (*attach)(void *arg), void *arg)
+{
+    pthread_mutex_lock(&g_lock);
+    size_t n = snapshot_locked(id, dst, capacity);
+    if (attach)
+        attach(arg);
+    pthread_mutex_unlock(&g_lock);
     return n;
 }
 
 void log_buffer_shutdown(void)
 {
-    pthread_mutex_lock(&lock);
-
-    while (head) {
-        log_entry_t *next = head->next;
-        free(head);
-        head = next;
+    pthread_mutex_lock(&g_lock);
+    while (g_head) {
+        log_entry_t *next = g_head->next;
+        free(g_head);
+        g_head = next;
     }
-
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&g_lock);
 }
