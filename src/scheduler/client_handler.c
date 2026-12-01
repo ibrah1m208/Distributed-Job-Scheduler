@@ -196,10 +196,17 @@ static int on_nodes(client_slot_t *c, const msg_header_t *h)
     return rc;
 }
 
-/* Reply to a submit: the status/id pair, plus the reason as an error line. */
-static int submit_reply(client_slot_t *c, proto_err_t e, uint32_t id, const char *reason)
+/* Reply to a submit: the status/id pair (+ an optional note such as "WAITING on Job 1"),
+ * plus the reason as an error line when it failed. */
+static int submit_reply_note(client_slot_t *c, proto_err_t e, uint32_t id, const char *reason,
+                             const char *note)
 {
-    msg_submit_resp_t r = { (int32_t)htonl((uint32_t)e), htonl(id) };
+    msg_submit_resp_t r;
+    memset(&r, 0, sizeof r);
+    r.status = (int32_t)htonl((uint32_t)e);
+    r.job_id = htonl(id);
+    if (note)
+        snprintf(r.note, sizeof r.note, "%s", note);
     if (client_send(c, MSG_SUBMIT_RESP, &r, sizeof r) < 0)
         return -1;
     if (e != ERR_NONE && e != ERR_QUEUE_FULL && reason && reason[0])
@@ -207,7 +214,21 @@ static int submit_reply(client_slot_t *c, proto_err_t e, uint32_t id, const char
     return 0;
 }
 
-/* `submit` (Section 3). */
+static int submit_reply(client_slot_t *c, proto_err_t e, uint32_t id, const char *reason)
+{
+    return submit_reply_note(c, e, id, reason, NULL);
+}
+
+/* "WAITING on Job 1" / "WAITING on Jobs 1, 2, 3" for the client's submit confirmation. */
+static void waiting_note(const job_spec_t *spec, char *out, size_t len)
+{
+    size_t off = 0;
+    append(out, len, &off, "WAITING on Job%s ", spec->depends_count == 1 ? "" : "s");
+    for (uint32_t i = 0; i < spec->depends_count; i++)
+        append(out, len, &off, "%s%u", i ? ", " : "", (unsigned)spec->depends_on_ids[i]);
+}
+
+/* `submit` (Section 3, plus the flags of Sections 8, 10, 12). */
 static int on_submit(client_slot_t *c, const msg_header_t *h, const char *buf)
 {
     if (h->len != sizeof(msg_submit_t))
@@ -230,86 +251,68 @@ static int on_submit(client_slot_t *c, const msg_header_t *h, const char *buf)
     if (bad)
         return submit_reply(c, ERR_BAD_REQUEST, 0, bad);
 
-    /* preemptible, group_id, depends_on_ids, cron_every_sec stay 0 until
-     * Member 3's sections add them to msg_submit_t. */
     job_spec_t spec;
     memset(&spec, 0, sizeof spec);
     snprintf(spec.binary_path, sizeof spec.binary_path, "%s", m.binary);
-    spec.cores    = cores;
-    spec.ram_mb   = ram_mb;
-    spec.time_sec = time_sec;
-    spec.prio     = prio;
-    spec.gpus     = gpus;
-
-    spec.group_id = ntohl(m.group_id);
-    spec.preemptible = ntohl(m.preemptible) != 0;
+    spec.cores          = cores;
+    spec.ram_mb         = ram_mb;
+    spec.time_sec       = time_sec;
+    spec.prio           = prio;
+    spec.gpus           = gpus;
+    spec.group_id       = ntohl(m.group_id);
+    spec.preemptible    = ntohl(m.preemptible) != 0;
     spec.cron_every_sec = ntohl(m.cron_every_sec);
-    
-m.depends_expr[sizeof m.depends_expr - 1] = '\0';
 
-if (spec.cron_every_sec > 0 &&
-    m.depends_expr[0] != '\0') {
-    return submit_reply(
-        c, ERR_BAD_REQUEST, 0,
-        "Cannot combine -every with -depends-on");
-}
+    m.depends_expr[sizeof m.depends_expr - 1] = '\0';
+    if (spec.cron_every_sec > 0 && m.depends_expr[0] != '\0')
+        return submit_reply(c, ERR_BAD_REQUEST, 0, "Cannot combine -every with -depends-on");
 
-char dep_error[REASON_MAX_LEN] = "";
+    /* Section 8: resolve "1,2,g3" into job ids NOW (submit time), rejecting unknown
+     * jobs / groups. dependencies_parse() reads the job table, so it needs its lock. */
+    char dep_error[REASON_MAX_LEN] = "";
+    job_table_lock();
+    proto_err_t dep_result = dependencies_parse(m.depends_expr, spec.depends_on_ids, MAX_DEPS,
+                                                &spec.depends_count, dep_error, sizeof dep_error);
+    job_table_unlock();
+    if (dep_result != ERR_NONE)
+        return submit_reply(c, dep_result, 0, dep_error);
 
-proto_err_t dep_result = dependencies_parse(
-    m.depends_expr,
-    spec.depends_on_ids,
-    MAX_DEPS,
-    &spec.depends_count,
-    dep_error,
-    sizeof dep_error);
-
-if (dep_result != ERR_NONE) {
-    return submit_reply(
-        c, dep_result, 0, dep_error);
-}
-
-    /* Member 3: queue-full, PATH-vs-file detection, SHA-1, binary_size.
-     * Never blocks: a full queue comes back as ERR_QUEUE_FULL (Section 4A). */
-    uint32_t id = 0;
-    job_state_t st = JOB_QUEUED;
-    char err[REASON_MAX_LEN] = "";
-
+    /* Section 12: -every registers a template (own id numbering) and injects run #1 now. */
     if (spec.cron_every_sec > 0) {
         uint32_t template_id = 0;
         char cron_error[REASON_MAX_LEN] = "";
+        proto_err_t cron_err = cron_add_template(&spec, c->user, &template_id,
+                                                 cron_error, sizeof cron_error);
+        if (cron_err != ERR_NONE)
+            return submit_reply(c, cron_err, 0, cron_error);
 
-        proto_err_t cron_err = cron_add_template(
-            &spec,
-            c->user,
-            &template_id,
-            cron_error,
-            sizeof cron_error);
-
-        if (cron_err != ERR_NONE) {
-            return submit_reply(
-                c, cron_err, 0, cron_error);
-        }
-
+        log_line(NULL, "Cron template %u (every %us, %s) SUBMITTED by %s",
+                 (unsigned)template_id, (unsigned)spec.cron_every_sec, spec.binary_path, c->user);
         char reply[128];
-        snprintf(reply, sizeof reply,
-                "[Client] Cron template ID assigned: %u",
-                (unsigned)template_id);
-
+        snprintf(reply, sizeof reply, "[Client] Cron template registered.\n"
+                 "[Client] Template ID assigned: %u", (unsigned)template_id);
         sched_policy_kick();
         return send_text(c, reply);
     }
 
+    /* Member 3: queue-full, PATH-vs-file detection, SHA-1, binary_size, WAITING state.
+     * Never blocks: a full queue comes back as ERR_QUEUE_FULL (Section 4A). */
+    uint32_t id = 0;
+    job_state_t st = JOB_QUEUED;
+    char err[REASON_MAX_LEN] = "";
     proto_err_t e = job_table_submit(&spec, c->user, &id, &st, err, sizeof err);
 
+    char note[REASON_MAX_LEN] = "";
     if (e == ERR_NONE) {
-        /* PDF Section 3. ASK MEMBER 3: if job_table_submit already logs this,
-         * delete this line so it isn't printed twice. */
         log_line(NULL, "Job %u SUBMITTED by %s", (unsigned)id, c->user);
+        if (st == JOB_WAITING)
+            waiting_note(&spec, note, sizeof note);
+        else if (st == JOB_CANCELLED)
+            snprintf(note, sizeof note, "CANCELLED: a dependency already failed");
     }
 
     /* Client prints "Job submitted / Job ID assigned: N", or "queue is full". */
-    int rc = submit_reply(c, e, id, err);
+    int rc = submit_reply_note(c, e, id, err, note);
 
     if (e == ERR_NONE)
         sched_policy_kick();                     /* sched_policy.h: kick on submit */
@@ -423,72 +426,99 @@ static int on_cancel(client_slot_t *c, const msg_header_t *h, const char *buf)
 }
 
 
-/* logs <job_id> [-f] */
-static int on_logs(client_slot_t *c,
-                   const msg_header_t *h,
-                   const char *buf)
+/* Subscribe a client to a job's live output (called by log_buffer_attach() with the
+ * buffer lock held). Leaves the client's send lock HELD, so the snapshot goes out before
+ * any live chunk; on_logs() releases it. */
+typedef struct {
+    client_slot_t *c;
+    uint32_t       job_id;
+} follow_attach_t;
+
+static void follow_attach_cb(void *arg)
+{
+    follow_attach_t *a = arg;
+    pthread_mutex_lock(&g_reg_lock);
+    a->c->following_job = a->job_id;
+    pthread_mutex_unlock(&g_reg_lock);
+    pthread_mutex_lock(&a->c->send_mtx);
+}
+
+/* End this client's follow of job_id (if still following it) with MSG_LOG_FOLLOW_END. */
+static int end_follow_one(client_slot_t *c, uint32_t job_id)
+{
+    pthread_mutex_lock(&g_reg_lock);
+    bool match = c->following_job == job_id;
+    if (match) {
+        c->following_job = 0;
+        pthread_mutex_lock(&c->send_mtx);
+    }
+    pthread_mutex_unlock(&g_reg_lock);
+    if (!match)
+        return 0;
+
+    msg_job_ref_t ref = { htonl(job_id) };
+    int rc = locked_send(c, MSG_LOG_FOLLOW_END, &ref, sizeof ref);
+    pthread_mutex_unlock(&c->send_mtx);
+    return rc;
+}
+
+/* `logs <job_id>` and `logs <job_id> -f` (Section 6). */
+static int on_logs(client_slot_t *c, const msg_header_t *h, const char *buf)
 {
     if (h->len != sizeof(msg_logs_req_t))
-        return send_error(c, ERR_BAD_REQUEST,
-                          "Invalid logs request");
+        return send_error(c, ERR_BAD_REQUEST, "Invalid logs request");
 
     msg_logs_req_t req;
     memcpy(&req, buf, sizeof req);
-
     uint32_t job_id = ntohl(req.job_id);
-    int follow = req.follow != 0;
+    bool     follow = req.follow != 0;
 
     job_status_t status;
-
-    proto_err_t err =
-        job_table_get_status(job_id, &status);
-
+    proto_err_t err = job_table_get_status(job_id, &status);
     if (err != ERR_NONE)
-        return send_error(c, err,
-                          "Job %u not found",
-                          (unsigned)job_id);
+        return send_error(c, err, "Job %u not found", (unsigned)job_id);
 
-    unsigned char snapshot[LOG_BUFFER_BYTES];
+    /* Room for the 64 KB of retained output plus the footer. Heap: thread stacks are small. */
+    static const char footer[] = "-- End of logs --";
+    size_t cap = LOG_BUFFER_BYTES + sizeof footer + 64;
+    char *out = malloc(cap);
+    if (!out)
+        return send_error(c, ERR_BAD_REQUEST, "scheduler out of memory");
 
-    size_t total =
-        log_buffer_snapshot(job_id,
-                            snapshot,
-                            sizeof snapshot);
+    if (!follow) {
+        /* One text reply, so the client prints it in one piece. */
+        size_t n = log_buffer_snapshot(job_id, out, LOG_BUFFER_BYTES);
+        if (n == 0)
+            n = (size_t)snprintf(out, cap, "(no output yet)\n");
+        else if (out[n - 1] != '\n')
+            out[n++] = '\n';
+        memcpy(out + n, footer, sizeof footer - 1);
+        n += sizeof footer - 1;
+        int rc = client_send(c, MSG_TEXT_RESP, out, (uint32_t)n);
+        free(out);
+        return rc;
+    }
 
-    for (size_t off = 0; off < total;) {
-        uint32_t n =
-            (total - off > PROTO_OUT_CHUNK)
-            ? PROTO_OUT_CHUNK
-            : (uint32_t)(total - off);
-
-        if (client_send(c, MSG_LOG_CHUNK,
-                        snapshot + off, n) < 0)
-            return -1;
-
+    /* Follow: snapshot + subscribe atomically, then send the snapshot while still holding
+     * our send lock (taken in follow_attach_cb) so live chunks queue up behind it. */
+    follow_attach_t a = { c, job_id };
+    size_t total = log_buffer_attach(job_id, out, LOG_BUFFER_BYTES, follow_attach_cb, &a);
+    int rc = 0;
+    for (size_t off = 0; off < total && rc == 0;) {
+        uint32_t n = (total - off > PROTO_OUT_CHUNK) ? PROTO_OUT_CHUNK : (uint32_t)(total - off);
+        rc = locked_send(c, MSG_LOG_CHUNK, out + off, n);
         off += n;
     }
+    pthread_mutex_unlock(&c->send_mtx);
+    free(out);
+    if (rc < 0)
+        return -1;
 
-    if (follow) {
-        /* Finished jobs do not need a subscription. */
-        if (status.state == JOB_COMPLETED ||
-            status.state == JOB_FAILED ||
-            status.state == JOB_CANCELLED ||
-            status.state == JOB_FAILED_PERMANENT) {
-            return client_send(c, MSG_LOG_FOLLOW_END,
-                   NULL, 0);
-        }
+    log_line(NULL, "Client '%s' following Job %u logs", c->user, (unsigned)job_id);
 
-        pthread_mutex_lock(&g_reg_lock);
-        c->following_job = job_id;
-        pthread_mutex_unlock(&g_reg_lock);
-
-        log_line(NULL,
-                 "Client '%s' following Job %u logs",
-                 c->user, (unsigned)job_id);
-    } else {
-        return send_text(c, "-- End of logs --");
-    }
-
+    /* Already finished (or finished while we subscribed): end the follow right away. */
+    if (job_table_get_status(job_id, &status) == ERR_NONE && job_state_is_terminal(status.state))
+        return end_follow_one(c, job_id);
     return 0;
 }
 
@@ -527,10 +557,9 @@ static int on_migrate(client_slot_t *c,
             msg, sizeof msg);
 
     if (err != ERR_NONE)
-        return send_error(c, err,
-                          "%s", msg);
+        return send_error(c, err, "%s", msg);
 
-    sched_policy_kick();
+    /* The job is requeued (and a pass kicked) once its worker reports STOP_MIGRATED. */
     return send_text(c, msg);
 }
 
@@ -577,8 +606,9 @@ static int on_cancel_cron(client_slot_t *c,
     char reply[128];
 
     snprintf(reply, sizeof reply,
-             "Cron template %u cancelled",
+             "[Client] Cron template %u cancelled (already queued or running copies are left alone).",
              (unsigned)template_id);
+    log_line(NULL, "Cron template %u CANCELLED by %s", (unsigned)template_id, c->user);
 
     return send_text(c, reply);
 }
@@ -596,7 +626,7 @@ static int handle_request(client_slot_t *c, const msg_header_t *h, const char *b
     else if (h->type == MSG_LOGS_REQ)    rc = on_logs(c, h, buf);
     else if (h->type == MSG_LOGS_DETACH) rc = on_logs_detach(c, h);
     else if (h->type == MSG_MIGRATE_REQ)
-    rc = on_migrate(c, h, buf);
+        rc = on_migrate(c, h, buf);
     else if (h->type == MSG_CRONS_REQ)
         rc = on_crons(c, h);
     else if (h->type == MSG_CANCEL_CRON_REQ)
@@ -748,27 +778,16 @@ void client_handler_send_log_chunk(uint32_t job_id, const void *data, uint32_t l
 
 void client_handler_finish_follow(uint32_t job_id)
 {
+    /* hooks.job_terminal: may be called with job_table_lock held, touches only the
+     * registry and sockets. */
+    if (job_id == 0)
+        return;
     for (size_t i = 0; i < MAX_CLIENTS; i++) {
         client_slot_t *c = &g_clients[i];
-
         pthread_mutex_lock(&g_reg_lock);
-
-        bool match = c->in_use &&
-                     c->following_job == job_id;
-
-        if (match) {
-            c->following_job = 0;
-            pthread_mutex_lock(&c->send_mtx);
-        }
-
+        bool hit = c->in_use && c->following_job == job_id;
         pthread_mutex_unlock(&g_reg_lock);
-
-        if (!match)
-            continue;
-
-        locked_send(c, MSG_LOG_FOLLOW_END,
-                    NULL, 0);
-
-        pthread_mutex_unlock(&c->send_mtx);
+        if (hit)
+            end_follow_one(c, job_id);
     }
 }
