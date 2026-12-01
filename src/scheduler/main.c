@@ -123,17 +123,10 @@ int main(int argc, char **argv)
              (unsigned)cfg.tcp_port, cfg.algo == ALGO_FIFO ? "FIFO" : "PRIORITY");
 
     /* Shared tables, before any thread that could use them starts. */
-    
-    if (worker_table_init() < 0 ||
-        client_handler_init() < 0 ||
-        log_buffer_init() < 0) {
-
-        log_line(NULL,
-                "ERROR: failed to initialize "
-                "scheduler subsystems");
+    if (worker_table_init() < 0 || client_handler_init() < 0 || log_buffer_init() < 0) {
+        log_line(NULL, "ERROR: failed to initialize scheduler subsystems");
         return EXIT_FAILURE;
     }
-
 
     /* Hooks Member 3's core calls into (sched_hooks.h). static: it lives for the
      * whole program, so it stays valid even if sched_policy keeps the pointer
@@ -146,6 +139,7 @@ int main(int argc, char **argv)
         .kill_worker_job    = worker_handler_kill_job,
         .migrate_worker_job = worker_handler_migrate_job,
         .notify_event       = client_handler_notify_event,
+        .job_terminal       = client_handler_finish_follow,
     };
 
     /* Also inits job_table, job_queue, cron, cache_map, checkpoint_store. */
@@ -187,7 +181,6 @@ int main(int argc, char **argv)
     heartbeat_monitor_stop();
     sched_policy_stop();                /* join the ticker, shut subsystems down */
     discovery_responder_stop();
-    
     log_buffer_shutdown();
 
     log_line(NULL, "Shutting down.");
