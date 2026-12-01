@@ -150,6 +150,54 @@ static int reconnect(const client_args_t *a, const char *username)
     return -1;
 }
 
+/* stdin is read with read(), not stdio: poll() cannot see lines that getline() already
+ * pulled into the FILE buffer, so several lines arriving at once (a paste, a script) would
+ * stall. Complete lines are taken out of this buffer one at a time. */
+static char   g_in[4096];
+static size_t g_in_len;
+static int    g_in_eof;
+
+/* Read what is available on stdin. Returns 0, or -1 on EOF / error. */
+static int stdin_fill(void)
+{
+    if (g_in_len >= sizeof g_in - 1)
+        return 0;                           /* full: the next take_line() empties it */
+    ssize_t n = read(STDIN_FILENO, g_in + g_in_len, sizeof g_in - 1 - g_in_len);
+    if (n < 0 && errno == EINTR)
+        return 0;
+    if (n <= 0) {
+        g_in_eof = 1;
+        return -1;
+    }
+    g_in_len += (size_t)n;
+    return 0;
+}
+
+/* Copy the next complete line (without '\n' / '\r') into out. A full buffer, or the
+ * last unterminated line at EOF, counts as a line too. Returns 1 if one was taken. */
+static int take_line(char *out, size_t cap)
+{
+    char *nl = memchr(g_in, '\n', g_in_len);
+    size_t used;
+    if (nl)
+        used = (size_t)(nl - g_in) + 1;
+    else if (g_in_len >= sizeof g_in - 1 || (g_in_eof && g_in_len > 0))
+        used = g_in_len;
+    else
+        return 0;
+
+    size_t n = nl ? (size_t)(nl - g_in) : used;
+    while (n > 0 && g_in[n - 1] == '\r')
+        n--;
+    if (n >= cap)
+        n = cap - 1;
+    memcpy(out, g_in, n);
+    out[n] = '\0';
+    memmove(g_in, g_in + used, g_in_len - used);
+    g_in_len -= used;
+    return 1;
+}
+
 static void print_prompt(void)
 {
     printf("client> ");
@@ -159,6 +207,10 @@ static void print_prompt(void)
 /* Print one message from the scheduler (a reply or an async event). */
 static void handle_server_msg(const msg_header_t *h, char *buf)
 {
+    /* An error while waiting to follow (e.g. "Job 9 not found"): back to the prompt. */
+    if (h->type == MSG_ERROR && follow_active())
+        follow_end();
+
     /* Replies: MSG_SUBMIT_RESP, MSG_TEXT_RESP, MSG_ERROR. */
     if (commands_print_reply(h, buf))
         return;
@@ -171,16 +223,17 @@ static void handle_server_msg(const msg_header_t *h, char *buf)
         follow_print_chunk(buf, h->len);
         return;
     }
-
-    if (h->type == MSG_LOG_FOLLOW_END) {
-        follow_end();
-        printf("\n-- Log following ended --\n");
-        return;
-    }
-
-    if (h->type == MSG_LOG_FOLLOW_END) {
-        follow_end();
-        printf("\n-- Log following ended --\n");
+    if (h->type == MSG_LOG_FOLLOW_END) {          /* Section 6: the followed job ended */
+        uint32_t job = follow_job();
+        if (h->len == sizeof(msg_job_ref_t)) {
+            msg_job_ref_t ref;
+            memcpy(&ref, buf, sizeof ref);
+            job = ntohl(ref.job_id);
+        }
+        if (follow_active() && job == follow_job()) {
+            follow_end();
+            printf("\n-- Job %u finished --\n", (unsigned)job);
+        }
         return;
     }
 }
@@ -222,33 +275,36 @@ int main(int argc, char **argv)
     /* Payloads can be up to 1 MB: static, not on the stack. +1 for the '\0'. */
     static char buf[PROTO_MAX_PAYLOAD + 1];
 
-    char  *line = NULL;                     /* getline buffer, reused every line */
-    size_t cap  = 0;
+    char line[sizeof g_in];
 
     print_prompt();
     for (;;) {
-        /* Wait on both: the user can type while events arrive at any time. */
-        if (follow_active() &&
-        follow_interrupt_requested()) {
-            net_send_msg(fd, MSG_LOGS_DETACH, NULL, 0);
-            follow_end();
+        /* Ctrl+C: while following, stop following and return to the prompt (never exit);
+         * at the prompt, just start a fresh prompt line. */
+        if (follow_interrupt_requested()) {
+            if (follow_active()) {
+                net_send_msg(fd, MSG_LOGS_DETACH, NULL, 0);
+                follow_end();
+            }
+            follow_clear_interrupt();
             printf("\n");
             print_prompt();
         }
-        
+
+        /* A complete line is already buffered (typed or pasted ahead): run it now. */
+        int have_line = !follow_active() && take_line(line, sizeof line);
+
+        if (!have_line && !follow_active() && g_in_eof)
+            break;                          /* Ctrl+D / end of input: quit */
+
+        /* Wait on both: the user can type while events arrive at any time.
+         * stdin is ignored while following (Ctrl+C is the only way out). */
         struct pollfd p[2] = {
-            {
-                .fd = follow_active()
-                    ? -1 : STDIN_FILENO,
-                .events = POLLIN
-            },
-            {
-                .fd = fd,
-                .events = POLLIN
-            },
+            { .fd = (follow_active() || have_line || g_in_eof) ? -1 : STDIN_FILENO, .events = POLLIN },
+            { .fd = fd, .events = POLLIN },
         };
 
-        if (poll(p, 2, -1) < 0) {
+        if (poll(p, 2, have_line ? 0 : -1) < 0) {
             if (errno == EINTR) continue;
             break;
         }
@@ -259,9 +315,10 @@ int main(int argc, char **argv)
             int r = net_recv_msg(fd, &h, buf, PROTO_MAX_PAYLOAD);
 
             if (!follow_active())
-            printf("\r\033[K");          /* erase the half-typed prompt line */
+                printf("\r\033[K");      /* erase the half-typed prompt line */
 
             if (r <= 0) {                   /* closed or garbage */
+                follow_end();               /* the subscription died with the connection */
                 close(fd);
                 fd = reconnect(&args, user);
                 if (fd < 0) {
@@ -275,53 +332,45 @@ int main(int argc, char **argv)
             handle_server_msg(&h, buf);
 
             if (!follow_active())
-                print_prompt();                /* redraw */
+                print_prompt();             /* redraw */
         }
 
-        /* b) User typed a line. */
+        /* b) More input from the user: buffer it, lines run at the top of the loop. */
         if (p[0].revents & (POLLIN | POLLHUP)) {
-            ssize_t n = getline(&line, &cap, stdin);
-            if (n < 0) {                    /* Ctrl+D: quit */
-                printf("\n");
+            if (stdin_fill() < 0 && g_in_len == 0)
+                printf("\n");               /* Ctrl+D on an empty line */
+            continue;
+        }
+
+        if (!have_line)
+            continue;
+
+        if (line[0] == '\0') {               /* empty line: just show the prompt again */
+            print_prompt();
+            continue;
+        }
+
+        /* Only SENDS the request; the reply arrives in (a),
+         * so events are never missed while waiting. */
+        cmd_result_t res = commands_handle(fd, line);
+
+        if (res == CMD_QUIT)
+            break;
+        if (res == CMD_FOLLOW)
+            follow_begin(commands_last_follow_job());
+        if (res == CMD_LOCAL)               /* nothing sent, no reply will redraw it */
+            print_prompt();
+        if (res == CMD_CONN_ERR) {          /* send failed: connection is gone */
+            close(fd);
+            fd = reconnect(&args, user);
+            if (fd < 0) {
+                fprintf(stderr, "[Client] Giving up.\n");
                 break;
             }
-
-            /* Strip trailing '\n' / '\r'. */
-            while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
-                line[--n] = '\0';
-
-            if (n == 0) {                   /* empty line: just show the prompt again */
-                print_prompt();
-                continue;
-            }
-
-            /* Only SENDS the request; the reply arrives in (a),
-             * so events are never missed while waiting. */
-            
-            cmd_result_t res = commands_handle(fd, line);
-
-            if (res == CMD_QUIT)
-                break;
-
-            if (res == CMD_FOLLOW) {
-                follow_begin(commands_last_follow_job());
-            }
-
-
-            if (res == CMD_CONN_ERR) {      /* send failed: connection is gone */
-                close(fd);
-                fd = reconnect(&args, user);
-                if (fd < 0) {
-                    fprintf(stderr, "[Client] Giving up.\n");
-                    break;
-                }
-            }
-            
-
+            print_prompt();
         }
     }
 
-    free(line);
     if (fd >= 0)
         close(fd);
     return EXIT_SUCCESS;
