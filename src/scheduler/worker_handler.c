@@ -9,7 +9,6 @@
 #include "scheduler/sched_policy.h"
 #include "scheduler/worker_table.h"
 #include "scheduler/log_buffer.h"
-#include "scheduler/client_handler.h"
 #include "common/log.h"
 #include "common/net.h"
 #include "common/util.h"     /* util_hton64 / util_ntoh64 (Member 1) */
@@ -123,10 +122,10 @@ static int on_job_finished(uint32_t wid, const msg_header_t *h, const char *buf)
     char reason[REASON_MAX_LEN];
     copy_netstr(reason, sizeof reason, f.reason, sizeof f.reason);
 
-    /* Member 3 releases the worker's resources, logs the change, sends the [Event]. */
+    /* Member 3 releases the worker's resources, logs the change, sends the [Event] and
+     * (through the job_terminal hook) ends any `logs -f` following this job. */
     job_table_on_finished(ntohl(f.job_id), (int32_t)ntohl((uint32_t)f.exit_code),
                           (int32_t)ntohl((uint32_t)f.term_signal), reason);
-    client_handler_finish_follow(ntohl(f.job_id));
     sched_policy_kick();                     /* freed resources: try queued jobs */
     return 0;
 }
@@ -213,7 +212,6 @@ static int on_cache_report(uint32_t wid, const msg_header_t *h, const char *buf)
 /* MSG_CHECKPOINT: msg_checkpoint_t + data (Section 14). */
 static int on_checkpoint(uint32_t wid, const msg_header_t *h, const char *buf)
 {
-    (void)wid;
     if (h->len < sizeof(msg_checkpoint_t))
         return -1;
 
@@ -223,7 +221,15 @@ static int on_checkpoint(uint32_t wid, const msg_header_t *h, const char *buf)
     if (len > PROTO_MAX_CKPT || h->len != sizeof(msg_checkpoint_t) + len)
         return -1;
 
-    checkpoint_store_put(ntohl(c.job_id), ntohl(c.seq), buf + sizeof(msg_checkpoint_t), len);
+    /* Only the worker the job is RUNNING on may update its checkpoint: a late one from a
+     * worker it already left must not overwrite newer progress. */
+    uint32_t job_id = ntohl(c.job_id);
+    if (!job_table_is_running_on(job_id, wid)) {
+        log_line(NULL, "Ignoring stale checkpoint for Job %u from Worker %u",
+                 (unsigned)job_id, (unsigned)wid);
+        return 0;
+    }
+    checkpoint_store_put(job_id, ntohl(c.seq), buf + sizeof(msg_checkpoint_t), len);
     return 0;
 }
 
@@ -260,6 +266,23 @@ static int handle_msg(uint32_t wid, const msg_header_t *h, const char *buf)
 /* ================================================================== */
 /* Connection thread                                                   */
 /* ================================================================== */
+
+static void count_running(job_t *job, void *arg)
+{
+    uint32_t *ctx = arg;                     /* ctx[0] = worker id, ctx[1] = count */
+    if (job->state == JOB_RUNNING && job->assigned_worker_id == ctx[0])
+        ctx[1]++;
+}
+
+/* Jobs the job table still has RUNNING on this worker. */
+static uint32_t running_jobs_on(uint32_t wid)
+{
+    uint32_t ctx[2] = { wid, 0 };
+    job_table_lock();
+    job_table_foreach(count_running, ctx);
+    job_table_unlock();
+    return ctx[1];
+}
 
 void worker_handler_run(int fd, const char *ip, const msg_worker_register_t *reg)
 {
@@ -305,11 +328,28 @@ void worker_handler_run(int fd, const char *ip, const msg_worker_register_t *reg
     }
 
     /* 5. Gone. Disconnect BEFORE close: detaches fd so nobody sends to a reused number. */
+    worker_info_t info;
+    bool drained = worker_table_get(wid, &info) == 0 && info.draining &&
+                   running_jobs_on(wid) == 0;
     int old = worker_table_disconnect(wid);
-    if (old >= 0 && old != WORKER_DEAD)
+    if (old >= 0 && old != WORKER_DEAD && drained) {
+        /* Section 9: a drained worker leaving is not a failure: its jobs have all
+         * finished, so there is nothing to rescue. */
+        log_line(NULL, "Worker %u DRAINING -> DISCONNECTED (drain complete, left the cluster)",
+                 (unsigned)wid);
+        cache_map_drop_worker(wid);
+        sched_policy_kick();
+    } else if (old >= 0 && old != WORKER_DEAD) {
+        /* Same as heartbeat.c for an ALIVE -> DEAD jump: users always see SUSPECTED first. */
+        if (old == WORKER_ALIVE) {
+            log_line(NULL, "Worker %u -> SUSPECTED (connection lost)", (unsigned)wid);
+            worker_handler_warn_users(wid, "WARNING: Worker %u SUSPECTED (missed heartbeat).",
+                                      (unsigned)wid);
+        }
         worker_handler_on_dead(wid, "connection lost");
-    else
+    } else {
         log_line(NULL, "Worker %u connection closed", (unsigned)wid);   /* already DEAD */
+    }
     close(fd);
 }
 
@@ -519,9 +559,9 @@ int worker_handler_dispatch(uint32_t worker_id, const job_t *job,
 
     /* 3. Assignment (network order, see proto.h). */
     d.assign.job_id  = htonl(job->id);
-    d.assign.attempt = htonl(job->attempts + 1);   /* 1-based; CONFIRM WITH MEMBER 3 */
-    /* PATH command name, or the binary's path on the scheduler (worker owner:
-     * take the basename if you only need a file name). */
+    d.assign.attempt = htonl(job->attempts + 1);   /* 1-based attempt number */
+    /* PATH command name, or the binary's path on the scheduler (the worker uses its
+     * basename as the file name inside the job directory). */
     copy_netstr(d.assign.binary, sizeof d.assign.binary,
                 job->spec.binary_path, sizeof job->spec.binary_path);
     d.assign.is_path_cmd = (uint8_t)(d.mode == MODE_PATH);
@@ -534,20 +574,30 @@ int worker_handler_dispatch(uint32_t worker_id, const job_t *job,
 
     if (d.bin)
         fclose(d.bin);
-    if (rc < 0)
+    if (rc < 0) {
         log_line(NULL, "ERROR: dispatch of Job %u to Worker %u failed",
                  (unsigned)job->id, (unsigned)worker_id);
+    } else if (d.mode == MODE_BINARY) {
+        log_line(NULL, "Job %u: sent %s (%llu bytes, sha1 %.4s...) -> Worker %u",
+                 (unsigned)job->id, job->spec.binary_path, (unsigned long long)d.bin_size,
+                 job->binary_sha1, (unsigned)worker_id);
+    } else if (d.mode == MODE_CACHED) {
+        log_line(NULL, "Job %u: %s already cached (sha1 %.4s...) on Worker %u, not sending",
+                 (unsigned)job->id, job->spec.binary_path, job->binary_sha1, (unsigned)worker_id);
+    }
+    if (rc == 0 && d.cp_len > 0)
+        log_line(NULL, "Job %u: sent checkpoint #%u (%zu bytes) -> Worker %u",
+                 (unsigned)job->id, (unsigned)cp_seq, d.cp_len, (unsigned)worker_id);
 
-    /* NOTE (raise with Member 3): this hook runs while they hold job_table_lock,
-     * and MODE_BINARY sends a whole file over the network. Every `status` waits
-     * for that. Fine for small binaries; for big ones, dispatch after the lock. */
+    /* sched_policy_tick() calls this AFTER releasing job_table_lock, so a large binary
+     * transfer never delays `status` / `nodes` (Section 4A). */
     return rc;
 }
 
 int worker_handler_kill_job(uint32_t worker_id, uint32_t job_id, const char *reason)
 {
-    /* The hook only passes a reason, so a reason starting with "preempt" means
-     * MSG_JOB_PREEMPT, anything else MSG_JOB_KILL.  *** CONFIRM WITH MEMBER 3 *** */
+    /* The hook only passes a reason: preempt.c's reasons start with "preempt" and become
+     * MSG_JOB_PREEMPT; anything else (user cancel) is MSG_JOB_KILL. */
     int preempt = reason && strncmp(reason, "preempt", 7) == 0;
     uint16_t type = preempt ? MSG_JOB_PREEMPT : MSG_JOB_KILL;
 
