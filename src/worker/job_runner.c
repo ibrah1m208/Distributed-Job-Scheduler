@@ -233,7 +233,7 @@ void job_runner_on_assign(const msg_job_assign_t *a)
     int32_t id = (int32_t)ntohl(a->job_id);
     job_runner_lock();
     job_t *j = job_runner_find_locked(id);
-    int fresh = 0;
+    int fresh = 0;                                                        /* first assign for this job */
     if (j) {
         /* A second assign for a pending job is the scheduler's answer to MSG_NEED_BINARY: restart the transfer. */
         if (!(j->state == JS_PENDING && (j->awaiting & AWAIT_BINARY))) { job_runner_unlock(); return; }
@@ -253,7 +253,9 @@ void job_runner_on_assign(const msg_job_assign_t *a)
     j->binary_size = util_ntoh64(a->binary_size);
     memcpy(j->path, a->binary, sizeof j->path - 1);                       /* field may lack a NUL */
     j->path[sizeof j->path - 1] = '\0';
-    if (fresh && checkpoint_attach_stash_locked(j)) wlog("Job %d will resume from checkpoint #%u", id, j->ckpt_seq);
+    /* The scheduler sends MSG_CHECKPOINT_RESTORE right before every assign (also the
+     * re-sent one after MSG_NEED_BINARY), so pick it up whenever the job has not started. */
+    if (checkpoint_attach_stash_locked(j) && fresh) wlog("Job %d will resume from checkpoint #%u", id, j->ckpt_seq);
 
     wlog("Job %d ASSIGNED (attempt %u), forking...", id, j->attempt);
     j->awaiting = 0;
