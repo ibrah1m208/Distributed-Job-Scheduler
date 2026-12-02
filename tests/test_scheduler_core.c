@@ -1139,6 +1139,16 @@ static void test_step12_checkpoint_and_migrate(void)
     sched_policy_tick();
     CHECK(atomic_load(&s4_dispatch_count) == 1 && s4_dispatched_workers[0] == 1002);
 
+    /* Worker dies during the SIGTERM -> SIGKILL grace period (before STOP_MIGRATED):
+     * the job was being migrated anyway, so the rescue must not use up an attempt. */
+    CHECK(checkpoint_store_migrate(jid, "lordz", err, sizeof err) == ERR_NONE);
+    job_table_rescue(1002);
+    CHECK(job_table_get_status(jid, &status) == ERR_NONE);
+    CHECK(status.state == JOB_QUEUED && status.attempts == 0);
+    atomic_store(&s4_dispatch_count, 0);
+    sched_policy_tick();
+    CHECK(atomic_load(&s4_dispatch_count) == 1 && s4_dispatched_workers[0] == 1002);
+
     /* Terminal state drops checkpoint */
     job_table_on_finished(jid, 0, 0, "");
     ckpt_info_t info;
