@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 /* The cache report hashes are passed straight to cache_map_set_all(). */
@@ -286,6 +287,10 @@ static uint32_t running_jobs_on(uint32_t wid)
 
 void worker_handler_run(int fd, const char *ip, const msg_worker_register_t *reg)
 {
+    /* A stuck worker must not block senders forever (see WORKER_SEND_TIMEOUT_SEC). */
+    struct timeval tv = { .tv_sec = WORKER_SEND_TIMEOUT_SEC, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+
     /* 1. Register. */
     uint32_t wid = worker_table_add(ip, fd, reg->cores, reg->ram_mb, reg->gpus);
     if (wid == 0) {
