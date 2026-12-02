@@ -1,14 +1,14 @@
 /*
  * job_table.c - Job table, state machine, submit / cancel / rescue.  (Member 3)
  *
- * Step 1 (done): storage - hash table (chained via job->table_next), id counter starting at 1,
- *                create / find / exists / foreach / group lookup, timing bookkeeping in job_set_state.
- * Step 3 (done): job_set_state notifications, submit, status snapshot, cancel, rescue,
- *                and worker-event handlers (finished / stopped / stats / telemetry).
- * TODO Step 7  : submit with dependencies / cron, terminal dependency triggers.
- * TODO Step 9  : release preemption holds when a prio-1 job starts or terminates.
- * TODO Step 11 : job_table_on_need_binary() cache_map_remove + re-dispatch.
- * TODO Step 12 : checkpoint_store_get_info() in job_table_get_status().
+ *  - Storage: hash table chained via job->table_next, ids start at 1, never reused.
+ *  - job_set_state(): the single choke point for every job state change. It logs the
+ *    transition (Section 7), pushes the owner's [Event] (Section 3), triggers dependency
+ *    unblocking / cascading cancels (Section 8), drops the checkpoint of a finished job
+ *    (Section 14), releases preemption holds (Section 10) and ends `logs -f` followers.
+ *  - Client entry points: submit (incl. -every / -depends-on), status, cancel.
+ *  - Worker events: finished / stopped (cancel, preempt, migrate, reject) / stats /
+ *    telemetry / need-binary, and rescue of jobs on a DEAD worker (Section 4C).
  *
  * Jobs are heap-allocated, kept after they finish (so `status` works on history), and freed only
  * in job_table_init()/job_table_shutdown().
@@ -82,7 +82,7 @@ double job_elapsed_sec(const struct timespec *from, const struct timespec *to)
            (double)(to->tv_nsec - from->tv_nsec) / 1e9;
 }
 
-/* ---------------------------------------------------------------- storage (Step 1) */
+/* ---------------------------------------------------------------- storage */
 
 job_t *job_table_create(const job_spec_t *spec, const char *user)
 {
@@ -166,6 +166,8 @@ void job_set_state(job_t *job, job_state_t new_state, const char *reason)
     job_state_t old = job->state;
     job->state = new_state;
 
+    if (new_state != JOB_RUNNING)
+        job->migrating = false;
     if (new_state == JOB_QUEUED)
         job_now(&job->queued_since);            /* aging restarts every time the job re-enters the queue */
     else if (new_state == JOB_RUNNING)
@@ -198,11 +200,15 @@ void job_set_state(job_t *job, job_state_t new_state, const char *reason)
         sched_notify(job->user, "Job %u FAILED_PERMANENT (exceeded %u attempts).",
                      (unsigned)job->id, (unsigned)JOB_MAX_ATTEMPTS);
         break;
-    case JOB_CANCELLED:
+    case JOB_CANCELLED: {
+        /* The log line says "kill sent, requested by X"; the user only needs "requested by X". */
+        const char *why = reason && reason[0] ? reason : "cancelled";
+        if (strncmp(why, "kill sent, ", 11) == 0)
+            why += 11;
         sched_notify(job->user, "Job %u %s -> CANCELLED (%s).",
-                     (unsigned)job->id, job_state_str(old),
-                     reason && reason[0] ? reason : "cancelled");
+                     (unsigned)job->id, job_state_str(old), why);
         break;
+    }
     case JOB_QUEUED:
         if (old == JOB_LOST)
             sched_notify(job->user, "Job %u (attempt %u) moved back to QUEUED.",
@@ -215,12 +221,15 @@ void job_set_state(job_t *job, job_state_t new_state, const char *reason)
     if (job_state_is_terminal(new_state)) {
         dependencies_on_job_terminal(job->id, new_state);
         checkpoint_store_drop(job->id);
+        const sched_hooks_t *h = sched_hooks();
+        if (h->job_terminal)
+            h->job_terminal(job->id);
     }
     if (new_state == JOB_RUNNING || job_state_is_terminal(new_state))
         preempt_release_holds(job->id);
 }
 
-/* ---------------------------------------------------------------- client entry points (Step 3) */
+/* ---------------------------------------------------------------- client entry points */
 
 static void set_err(char *buf, size_t len, const char *msg)
 {
@@ -285,8 +294,10 @@ proto_err_t job_table_submit(const job_spec_t *spec, const char *user,
         }
     }
 
-    /* Check capacity BEFORE creating a QUEUED job so QUEUE_FULL does not burn an id. */
-    if (spec->depends_count == 0 && job_queue_count() >= JOB_QUEUE_CAPACITY) {
+    /* Check capacity BEFORE creating the job so QUEUE_FULL does not burn an id or leave a
+     * half-created job behind (a job whose dependencies are already COMPLETED goes straight
+     * into the queue too). */
+    if (job_queue_count() >= JOB_QUEUE_CAPACITY) {
         pthread_mutex_unlock(&g_table_lock);
         set_err(err_msg, err_len, "Queue is full");
         return ERR_QUEUE_FULL;
@@ -307,6 +318,7 @@ proto_err_t job_table_submit(const job_spec_t *spec, const char *user,
     if (init_state == JOB_WAITING) {
         job_set_state(j, JOB_WAITING, "waiting on dependencies");
     } else if (init_state == JOB_CANCELLED) {
+        j->state = JOB_WAITING;                 /* never queued: it starts out waiting */
         job_set_state(j, JOB_CANCELLED, "dependency already failed or cancelled");
     } else {
         proto_err_t rc = job_queue_push(j);
@@ -455,7 +467,7 @@ void job_table_rescue(uint32_t dead_worker_id)
     pthread_mutex_unlock(&g_table_lock);
 }
 
-/* ---------------------------------------------------------------- worker events (Step 3) */
+/* ---------------------------------------------------------------- worker events */
 
 void job_table_on_finished(uint32_t job_id, int32_t exit_code, int32_t term_signal, const char *reason)
 {
@@ -506,8 +518,23 @@ void job_table_on_stopped(uint32_t job_id, uint32_t kind, const char *reason, ui
 
     if (kind == STOP_CANCELLED) {
         job_set_state(j, JOB_CANCELLED, reason && reason[0] ? reason : "stopped");
+    } else if (kind == STOP_MIGRATED) {
+        /* Section 14: the job wrote its last checkpoint (SIGTERM) before this message, so the
+         * stored one is the one it resumes from. excluded_worker_id stays set for the pass. */
+        j->excluded_worker_id = wid;
+        job_set_state(j, JOB_QUEUED, reason && reason[0] ? reason : "migrated");
+        job_queue_push_force(j);
+        ckpt_info_t ck;
+        if (checkpoint_store_get_info(job_id, &ck))
+            sched_notify(j->user, "Job %u stopped on Worker %u and moved back to QUEUED; "
+                         "it resumes from checkpoint #%u.",
+                         (unsigned)job_id, (unsigned)wid, (unsigned)ck.seq);
+        else
+            sched_notify(j->user, "Job %u stopped on Worker %u and moved back to QUEUED; "
+                         "no checkpoint yet, it restarts from the beginning.",
+                         (unsigned)job_id, (unsigned)wid);
     } else {
-        /* STOP_PREEMPTED, STOP_MIGRATED, STOP_REJECTED: re-queue WITHOUT consuming an attempt. */
+        /* STOP_PREEMPTED, STOP_REJECTED: re-queue WITHOUT consuming an attempt. */
         const char *why = (reason && reason[0]) ? reason : "requeued";
         job_set_state(j, JOB_QUEUED, why);
         job_queue_push_force(j);
@@ -570,4 +597,13 @@ void job_table_on_need_binary(uint32_t job_id, uint32_t worker_id, const char *s
 
     h->dispatch(worker_id, &job_copy, cp_data, cp_len, cp_seq, true);
     free(cp_data);
+}
+
+bool job_table_is_running_on(uint32_t job_id, uint32_t worker_id)
+{
+    pthread_mutex_lock(&g_table_lock);
+    job_t *j = job_table_find(job_id);
+    bool ok = j && j->state == JOB_RUNNING && j->assigned_worker_id == worker_id;
+    pthread_mutex_unlock(&g_table_lock);
+    return ok;
 }
