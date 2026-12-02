@@ -2,6 +2,8 @@
 
 # Saseeth
 - https://share.gemini.google/c0QWbaDsRSDm
+- https://claude.ai/code/cshk_01T6df6iZmjThMRdPt3m591AEK39E95nM5XCjuM8EFmhU2
+- https://claude.ai/share/8e20da25-6b49-4caa-838d-1a667ac91857
 
 # Harry
 - https://claude.ai/share/2dcba1cb-391d-4d13-9493-2c0f0a054575
