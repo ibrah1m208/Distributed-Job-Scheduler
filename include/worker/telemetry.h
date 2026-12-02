@@ -10,6 +10,7 @@ typedef struct {
     uint64_t peak_rss_kb;     /* highest rss_kb seen */
     uint64_t page_faults;     /* minor + major */
     uint64_t cpu_ms;          /* user + system */
+    uint64_t vm_kb;           /* virtual address space (what RLIMIT_AS caps on Linux) */
     int32_t  job_id;
     uint32_t pad;
 } job_telemetry_t;
