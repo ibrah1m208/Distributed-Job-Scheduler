@@ -168,8 +168,10 @@ void job_set_state(job_t *job, job_state_t new_state, const char *reason)
 
     if (new_state != JOB_RUNNING)
         job->migrating = false;
-    if (new_state == JOB_QUEUED)
+    if (new_state == JOB_QUEUED) {
         job_now(&job->queued_since);            /* aging restarts every time the job re-enters the queue */
+        job->aged_prio = 0;                     /* ... and so does the "aged:" log line */
+    }
     else if (new_state == JOB_RUNNING)
         job_now(&job->start_time);
     else if (job_state_is_terminal(new_state))
@@ -237,6 +239,47 @@ static void set_err(char *buf, size_t len, const char *msg)
         snprintf(buf, len, "%s", msg ? msg : "");
 }
 
+/* Section 13: "The scheduler process has to be able to read [the binary]".
+ * The client sends its own realpath(), which only matches the scheduler's filesystem when
+ * both run on the same machine. For a client on another laptop (TEST.md: "any two members
+ * may be asked to run clients") try the path's trailing parts relative to the scheduler's
+ * working directory, longest first, keeping at least one directory component:
+ *   /home/alice/osn/sample_test/hello -> home/alice/osn/sample_test/hello, alice/osn/...,
+ *   osn/sample_test/hello, sample_test/hello.
+ * Bare command names ("ls") are left alone: the worker runs them from PATH. */
+static void resolve_binary_path(job_spec_t *spec)
+{
+    const char *p = spec->binary_path;
+    if (!strchr(p, '/'))
+        return;
+
+    struct stat st;
+    char *abs = NULL;
+    if (stat(p, &st) == 0 && S_ISREG(st.st_mode)) {
+        abs = realpath(p, NULL);
+    } else {
+        for (const char *s = strchr(p, '/'); s; s = strchr(s, '/')) {
+            while (*s == '/')
+                s++;
+            if (!strchr(s, '/'))
+                break;                                  /* never match on a bare file name */
+            if (stat(s, &st) == 0 && S_ISREG(st.st_mode) && (abs = realpath(s, NULL)) != NULL) {
+                log_line("SCHEDULER", "Binary %s not found on the scheduler, using %s", p, abs);
+                break;
+            }
+        }
+    }
+
+    if (!abs) {
+        log_line("SCHEDULER", "WARNING: scheduler cannot read %s; the worker will try to run "
+                 "it by path (no transfer)", p);
+        return;
+    }
+    if (strlen(abs) < sizeof spec->binary_path)
+        memcpy(spec->binary_path, abs, strlen(abs) + 1);
+    free(abs);
+}
+
 proto_err_t job_table_submit(const job_spec_t *spec, const char *user,
                              uint32_t *job_id_out, job_state_t *state_out,
                              char *err_msg, size_t err_len)
@@ -258,6 +301,10 @@ proto_err_t job_table_submit(const job_spec_t *spec, const char *user,
         set_err(err_msg, err_len, "too many dependencies");
         return ERR_BAD_REQUEST;
     }
+    job_spec_t resolved = *spec;                /* cron templates store the resolved path too */
+    resolve_binary_path(&resolved);
+    spec = &resolved;
+
     if (spec->cron_every_sec > 0) {
         if (spec->depends_count > 0) {
             set_err(err_msg, err_len, "cannot combine -every with -depends-on");
@@ -451,8 +498,15 @@ void job_table_rescue(uint32_t dead_worker_id)
                 h->release_resources(dead_worker_id, j->spec.cores, j->spec.ram_mb, j->spec.gpus);
             j->assigned_worker_id = JOB_NO_WORKER;
 
-            job_set_state(j, JOB_LOST, "worker died");
-            j->attempts++;
+            /* Section 14: migrate never costs a retry. If the source worker dies during the
+             * SIGTERM -> 2 s -> SIGKILL window (before STOP_MIGRATED arrives), the job was
+             * already being moved, so finish the migration instead of charging an attempt.
+             * Read the flag BEFORE job_set_state(), which clears it on leaving RUNNING. */
+            bool was_migrating = j->migrating;
+
+            job_set_state(j, JOB_LOST, was_migrating ? "worker died during migration" : "worker died");
+            if (!was_migrating)
+                j->attempts++;
 
             if (j->attempts >= JOB_MAX_ATTEMPTS) {
                 snprintf(j->fail_reason, sizeof j->fail_reason,
