@@ -30,6 +30,12 @@
 /* Size of each MSG_JOB_BINARY_CHUNK we send (must be <= PROTO_MAX_PAYLOAD). */
 #define BINARY_CHUNK    (64 * 1024)
 
+/* SO_SNDTIMEO on every worker socket. A worker that stops reading (hung,
+ * suspended laptop) would otherwise block dispatch / kill / migrate sends, and
+ * with them the whole scheduling pass, forever. Applies per send() call, so a
+ * large binary transfer that keeps making progress is never cut off. */
+#define WORKER_SEND_TIMEOUT_SEC  10
+
 /* ---- connection thread (called from server.c) ---- */
 
 /* Register the worker, send MSG_REGISTER_ACK, then loop on its messages until
