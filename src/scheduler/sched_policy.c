@@ -168,6 +168,21 @@ typedef struct {
     uint32_t eff_prio;
 } sched_entry_t;
 
+/* TEST.md (Section 4B aging) waits for this line in the scheduler log:
+ *   [SCHEDULER] Job 7 aged: priority 3 -> 2 (queued 10s)
+ * One line per step, each exactly once per stay in the queue (job_set_state() resets
+ * aged_prio when the job re-enters QUEUED). Caller holds job_table_lock. */
+static void log_aging(job_t *j, uint32_t eff_prio)
+{
+    uint32_t prev = j->aged_prio ? j->aged_prio : j->spec.prio;
+    for (uint32_t p = prev; p > eff_prio; p--)
+        log_line("SCHEDULER", "Job %u aged: priority %u -> %u (queued %us)",
+                 (unsigned)j->id, (unsigned)p, (unsigned)(p - 1),
+                 (unsigned)((j->spec.prio - p + 1) * 10u));
+    if (eff_prio < prev)
+        j->aged_prio = eff_prio;
+}
+
 static int cmp_timespec(const struct timespec *a, const struct timespec *b)
 {
     if (a->tv_sec != b->tv_sec)
@@ -261,6 +276,8 @@ void sched_policy_tick(void)
             continue;
         entries[n].job      = raw[i];
         entries[n].eff_prio = sched_effective_prio(raw[i], &now);
+        if (g_algo == ALGO_PRIORITY)
+            log_aging(raw[i], entries[n].eff_prio);
         n++;
     }
     free(raw);
@@ -362,6 +379,14 @@ void sched_policy_tick(void)
                                 (j->binary_sha1[0] == '\0' ||
                                  !cache_map_has(chosen->id, j->binary_sha1));
 
+        /* Mark it cached NOW, not after dispatch(): a later job in this same pass with the
+         * same binary must see the copy that is about to land on this worker (Section 13
+         * tiebreaker), and must get the short "already cached" message instead of a second
+         * full transfer. Both go over the same socket in order, so the worker has stored the
+         * file before it reads the second assignment. Undone below if the dispatch fails. */
+        if (send_full_binary && j->binary_sha1[0] != '\0')
+            cache_map_add(chosen->id, j->binary_sha1);
+
         void    *cp_data = NULL;
         size_t   cp_len  = 0;
         uint32_t cp_seq  = 0;
@@ -406,6 +431,9 @@ void sched_policy_tick(void)
         free(pd->cp_data);
 
         if (drc != 0) {
+            if (pd->send_full_binary && pd->job_copy.binary_sha1[0] != '\0')
+                cache_map_remove(pd->worker_id, pd->job_copy.binary_sha1);
+
             /* Rollback under lock if the job wasn't already cancelled/rescued mid-flight. */
             job_table_lock();
             job_t *j = pd->job;
@@ -433,10 +461,6 @@ void sched_policy_tick(void)
             } else {
                 log_line("SCHEDULER", "Job %u -> Worker %u (only qualifying worker)",
                          (unsigned)pd->job_copy.id, (unsigned)pd->worker_id);
-            }
-            if (!pd->job_copy.is_path_cmd && pd->send_full_binary &&
-                pd->job_copy.binary_sha1[0] != '\0') {
-                cache_map_add(pd->worker_id, pd->job_copy.binary_sha1);
             }
             job_table_lock();
             if (pd->job->state == JOB_RUNNING && pd->job->assigned_worker_id == pd->worker_id)
