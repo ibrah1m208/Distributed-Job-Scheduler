@@ -12,6 +12,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 #include "common/sha1.h"
 #include "common/util.h"
@@ -80,6 +83,20 @@ static void send_stopped(int job_id, uint32_t kind, const char *why)
 
 void job_runner_reject(int job_id, const char *why) { send_stopped(job_id, STOP_REJECTED, why); }
 
+/* Remove /tmp/osn_job_<id>, but only if it is still the directory this job created.
+ * With several workers on one machine (and the same job id moving between them on
+ * migrate / rescue / preemption) the new worker may already have re-created the
+ * directory; deleting by name alone would wipe the new run's files. */
+static void cleanup_workdir_locked(job_t *j)
+{
+    if (!j->workdir[0] || j->workdir_ino == 0) return;      /* never created by us */
+    struct stat st;
+    if (lstat(j->workdir, &st) == 0 && S_ISDIR(st.st_mode) &&
+        st.st_dev == j->workdir_dev && st.st_ino == j->workdir_ino)
+        util_rm_rf(j->workdir);
+    j->workdir_ino = 0;
+}
+
 static void free_slot_locked(job_t *j)
 {
     if (j->cache_ref) cache_release(j->sha1);
@@ -99,6 +116,11 @@ static void finalize_locked(job_t *j)
     int code, sig;
     jobend_t end = diagnose_status(j->wait_status, j->kill_reason, j->time_sec, j->ram_mb,
                                    diag, sizeof diag, &code, &sig);
+    /* Output and the last checkpoint were sent above, so nothing needs the directory any
+     * more. Remove it BEFORE the final report: as soon as the scheduler reads that report it
+     * may requeue the job onto another worker on this same machine, which re-creates
+     * /tmp/osn_job_<id>. */
+    cleanup_workdir_locked(j);
     send_stats(j->job_id, &j->telem);
 
     switch (end) {
@@ -117,15 +139,14 @@ static void finalize_locked(job_t *j)
         wlog("Job %d stopped: %s", j->job_id, diag);
     }
 
-    util_rm_rf(j->workdir);                             /* only now: output is already sent */
     free_slot_locked(j);
 }
 
 static void fail_pending_locked(job_t *j, const char *why)
 {
     wlog("Job %d could not start: %s", j->job_id, why);
+    cleanup_workdir_locked(j);                          /* before the report: see finalize_locked */
     send_finished(j->job_id, -1, 0, why);
-    util_rm_rf(j->workdir);
     free_slot_locked(j);
 }
 
@@ -150,7 +171,17 @@ static char **build_env(const job_t *j, char **kv_out)
 static void child_exec(const job_t *j, char **envp)
 {
     setpgid(0, 0);
+#ifdef __linux__
+    pid_t worker_pid = getppid();
+#endif
     if (apply_job_limits(j->job_id, (int)j->ram_mb, (int)j->time_sec) < 0) _exit(126);
+#ifdef __linux__
+    /* If the worker is killed outright (kill -9, crash) nobody would ever reap or stop this
+     * job: it would keep running as an orphan. Ask the kernel to SIGKILL it when the worker
+     * dies. Set AFTER the setuid() in apply_job_limits(): a credential change clears it.
+     * (fork() runs on the worker's main thread, which lives as long as the worker.) */
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != worker_pid) _exit(126);
+#endif
 
     int fd = open(j->logpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);   /* 5B: stdout+stderr -> output.log */
     if (fd < 0) _exit(126);
@@ -181,6 +212,8 @@ static void start_locked(job_t *j)
     if (limits_prepare_workdir(j->job_id, j->workdir, sizeof j->workdir) < 0) {
         fail_pending_locked(j, "could not create job directory"); return;
     }
+    struct stat wst;
+    if (lstat(j->workdir, &wst) == 0) { j->workdir_dev = wst.st_dev; j->workdir_ino = wst.st_ino; }
     if (snprintf(j->logpath,  sizeof j->logpath,  "%s/output.log", j->workdir) >= (int)sizeof j->logpath ||
     snprintf(j->ckpt_dir, sizeof j->ckpt_dir, "%s/checkpoint", j->workdir) >= (int)sizeof j->ckpt_dir) {
     fail_pending_locked(j, "job directory path too long"); return;
@@ -324,9 +357,9 @@ void job_runner_on_cancel(int job_id, uint32_t reason)
     if (!j) { job_runner_unlock(); return; }
 
     if (j->state == JS_PENDING) {                                           /* never started */
+        cleanup_workdir_locked(j);                                          /* before the report */
         send_stopped(job_id, reason == CANCEL_PREEMPT ? STOP_PREEMPTED : reason == CANCEL_MIGRATE ? STOP_MIGRATED : STOP_CANCELLED,
                      "Stopped before start");
-        util_rm_rf(j->workdir);
         free_slot_locked(j);
     } else if (j->state == JS_RUNNING && j->kill_reason == KILL_NONE) {
         switch (reason) {
@@ -340,6 +373,26 @@ void job_runner_on_cancel(int job_id, uint32_t reason)
 }
 
 /* ---------- monitor thread: watchdog, memory watch, reaping (5A, 5C) ---------- */
+
+/* -ram enforcement on top of setrlimit (5A).
+ * macOS ignores RLIMIT_AS: enforce -ram on resident memory instead.
+ * Linux: RLIMIT_AS (= -ram) never kills anything; malloc() just starts returning NULL.
+ * A job that keeps leaking and ignores NULL (sample_test/leak) would then sit there until
+ * its -time limit and be reported as a timeout. So: a job whose address space has run
+ * into the cap (within max(10%, 8MB), never below half of it) AND that really uses the
+ * memory (resident >= half the cap) is reported as over its memory limit. */
+static int over_memory_limit(const job_t *j)
+{
+    uint64_t cap_kb = (uint64_t)j->ram_mb * 1024u;
+#ifdef __APPLE__
+    return j->telem.rss_kb > cap_kb;
+#else
+    uint64_t headroom = cap_kb / 10 > 8192u ? cap_kb / 10 : 8192u;
+    uint64_t near_cap = cap_kb > headroom ? cap_kb - headroom : 0;
+    if (near_cap < cap_kb / 2) near_cap = cap_kb / 2;
+    return j->telem.vm_kb >= near_cap && j->telem.rss_kb >= cap_kb / 2;
+#endif
+}
 
 static void *monitor_main(void *arg)
 {
@@ -355,13 +408,10 @@ static void *monitor_main(void *arg)
             if (now - j->last_sample_ms >= SAMPLE_PERIOD_MS) {              /* 5D: live numbers */
                 j->last_sample_ms = now;
                 if (telemetry_update(j->pid, &j->telem) == 0) {
-#ifdef __APPLE__
-                    /* macOS ignores RLIMIT_AS: enforce -ram on resident memory instead. */
-                    if (j->kill_reason == KILL_NONE && j->telem.rss_kb > (uint64_t)j->ram_mb * 1024u) {
+                    if (j->kill_reason == KILL_NONE && over_memory_limit(j)) {
                         j->kill_reason = KILL_MEMORY;
                         job_runner_kill_group(j, SIGKILL);
                     }
-#endif
                 }
             }
             if (j->kill_reason == KILL_NONE && now >= j->deadline_ms) {     /* wall-clock deadline */
@@ -424,7 +474,7 @@ void job_runner_kill_all(void)
             job_runner_kill_group(j, SIGKILL);
             int st; waitpid(j->pid, &st, 0);
         }
-        if (j->state != JS_FREE) { util_rm_rf(j->workdir); free_slot_locked(j); }
+        if (j->state != JS_FREE) { cleanup_workdir_locked(j); free_slot_locked(j); }
     }
     job_runner_unlock();
 }
