@@ -1,10 +1,9 @@
 /*
  * preempt.c - Priority 1 preemption of -preemptible jobs (Section 10).  (Member 3)
  *
- * Step 9: victim selection (lowest prio first, newest first, minimal set),
- *         kill via hooks ("preempt..." -> MSG_JOB_PREEMPT), push_force without
- *         consuming an attempt, and hold victims until the prio-1 job starts
- *         or reaches a terminal state.
+ * Victim selection (lowest prio first, newest first, minimal set), kill via hooks
+ * ("preempt..." -> MSG_JOB_PREEMPT), push_force without consuming an attempt, and hold
+ * victims until the prio-1 job starts or reaches a terminal state.
  */
 #include "scheduler/preempt.h"
 
