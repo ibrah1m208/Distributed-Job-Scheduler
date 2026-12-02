@@ -1,11 +1,12 @@
 /*
  * sched_policy.c - Scheduling pass + ticker thread + hooks storage.  (Member 3)
  *
- * Step 4 (done): sched_effective_prio() and sched_policy_tick() following the
- *                exact "Order of Scheduling Decisions" (FIFO / PRIORITY + aging,
- *                hold, quota, resource match, migration exclusion, load balance,
- *                checkpoint + binary dispatch, rollback on dispatch failure).
- * TODO Step 6  : ticker thread (1 s, or earlier on sched_policy_kick)
+ * sched_effective_prio() and sched_policy_tick() follow the exact "Order of Scheduling
+ * Decisions": FIFO / PRIORITY + aging, preemption hold, quota, resource match, migration
+ * exclusion, load balance, then checkpoint + binary dispatch (network I/O happens after
+ * job_table_lock is released) with rollback on dispatch failure.
+ * The ticker thread runs a pass (plus cron_tick) every second, or at once on
+ * sched_policy_kick().
  */
 #include "scheduler/sched_policy.h"
 
