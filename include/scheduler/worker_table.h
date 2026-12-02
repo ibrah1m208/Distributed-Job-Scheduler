@@ -100,7 +100,7 @@ int worker_table_on_heartbeat(uint32_t id, uint32_t cpu_load_pct, uint32_t runni
 /* Called every ~0.5 s by heartbeat.c. For every non-DEAD worker, recompute
  * missed = floor((now - last_heartbeat - grace) / HEARTBEAT_INTERVAL_SEC), with
  * grace = half an interval so normal delivery jitter never counts as a miss
- * (SUSPECTED after ~2.5 s of silence, DEAD after ~7.5 s), and apply
+ * (SUSPECTED after ~2.5 s of silence, DEAD after ~6.5 s), and apply
  *   missed >= HEARTBEAT_DEAD_MISSES    -> DEAD
  *   missed >= HEARTBEAT_SUSPECT_MISSES -> SUSPECTED
  * Writes each change into out[0..max-1] and returns how many.
