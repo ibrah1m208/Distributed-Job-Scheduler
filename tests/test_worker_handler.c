@@ -82,6 +82,7 @@ static struct {
 } R;
 
 void sched_policy_kick(void) { pthread_mutex_lock(&g_stub); R.kicks++; pthread_mutex_unlock(&g_stub); }
+bool job_table_is_running_on(uint32_t job_id, uint32_t worker_id) { (void)job_id; (void)worker_id; return true; }
 
 void job_table_on_telemetry(uint32_t job_id, uint64_t rss_kb, uint64_t peak_rss_kb,
                             uint64_t page_faults, uint64_t cpu_ms)
