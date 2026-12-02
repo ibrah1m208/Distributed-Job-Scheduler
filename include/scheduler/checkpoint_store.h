@@ -32,9 +32,11 @@ int  checkpoint_store_get_copy(uint32_t job_id, void **data_out, size_t *len_out
 
 void checkpoint_store_drop(uint32_t job_id);   /* job reached a terminal state */
 
-/* `migrate <job_id>`: validate RUNNING, ask the worker (hooks->migrate_worker_job), set
- * excluded_worker_id, requeue without using an attempt. ERR_NO_SUCH_JOB / ERR_BAD_REQUEST
- * with a clear message otherwise. */
+/* `migrate <job_id>`: validate (exists, owner, RUNNING, not already migrating), ask the
+ * worker to stop it (hooks->migrate_worker_job) and mark it migrating. The job is requeued
+ * (no attempt used, source worker excluded) when the worker reports STOP_MIGRATED, see
+ * job_table_on_stopped(). On success msg holds the text for the client; otherwise a clear
+ * error (ERR_NO_SUCH_JOB / ERR_NOT_OWNER / ERR_BAD_REQUEST). */
 proto_err_t checkpoint_store_migrate(uint32_t job_id, const char *requested_by,
                                      char *msg, size_t msg_len);
 
