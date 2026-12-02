@@ -40,6 +40,8 @@ typedef struct {
     int      cache_ref;                     /* holds a cache_mark_used() reference */
 
     char     workdir[JOB_PATH_MAX];         /* /tmp/osn_job_<id> */
+    dev_t    workdir_dev;                   /* identity of the directory WE created, so   */
+    ino_t    workdir_ino;                   /* cleanup never deletes another worker's one */
     char     logpath[JOB_PATH_MAX];         /* <workdir>/output.log */
     char     ckpt_dir[JOB_PATH_MAX];        /* <workdir>/checkpoint */
     char     exec_path[JOB_PATH_MAX + PATH_MAX_LEN]; /* what execvp() runs */
