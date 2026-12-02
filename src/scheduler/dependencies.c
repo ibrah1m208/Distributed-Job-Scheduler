@@ -1,8 +1,8 @@
 /*
  * dependencies.c - -depends-on / -group handling (Section 8).  (Member 3)
  *
- * Step 7: parse "1,2,g3" with submit-time group expansion, WAITING -> QUEUED
- *         when all dependencies complete, and cycle-safe cascading cancel.
+ * Parse "1,2,g3" with submit-time group expansion, WAITING -> QUEUED when all
+ * dependencies complete, and cycle-safe cascading cancel.
  */
 #include "scheduler/dependencies.h"
 
