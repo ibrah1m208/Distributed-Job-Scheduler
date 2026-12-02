@@ -88,3 +88,40 @@ make clean
 # Remove only compiled test binaries
 make clean-tests
 ```
+
+## Design Choices
+
+- **Concurrency model: thread per connection**
+  - Each accepted socket gets its own thread. It reads the hello, then serves that worker or client for the rest of the connection.
+  - Background threads: scheduler ticker (a pass plus the cron check every 1 s, or at once when an event wakes it through a condition variable), heartbeat monitor (every 0.5 s), discovery responder (UDP).
+  - Shared state (job table, job queue, worker table, cache map, checkpoints) is guarded by mutexes. A scheduling pass picks workers under the job-table lock, then sends binaries after releasing it, so `status` and `nodes` never wait behind a transfer.
+- **Bounded job queue** of 1024. A full queue answers `QUEUE_FULL`; jobs requeued by the scheduler itself (rescue, preemption) are never dropped.
+- **Binary transfer** in 64 KB chunks over the existing TCP connection (plain `read()`/`write()`, no `sendfile()`), keyed by SHA-1 for the worker cache.
+- **Worker tiebreak**: idle > binary cached > lower CPU % > fewer jobs > lower worker ID. Every choice is logged with its reason.
+- **Duplicate usernames**: two clients with the same name both stay logged in, each on its own connection.
+- **Job isolation**: each job runs in `/tmp/osn_job_<id>` with `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC` and a wall-clock deadline, and dies with its worker (`PR_SET_PDEATHSIG`).
+
+## Changed Defaults
+
+Values that are our own pick, or differ slightly from the requirements:
+
+| Setting | Value | Why |
+|---|---|---|
+| Heartbeat grace | 0.5 s (SUSPECTED ~2.5 s, DEAD ~6.5 s) | A heartbeat a few ms late must not flip a healthy worker to SUSPECTED |
+| `RLIMIT_NPROC` | 64 | Suggested starting point |
+| Worker send timeout | 10 s | A stuck worker socket can't block the scheduler; the worker is dropped |
+| Client send timeout | 2 s | Same, for a client that stops reading |
+| Client reconnect | 5 attempts, then exits (~34 s) | no limit provided |
+| Worker reconnect | every 2 s, forever (after the first connect) | Keeps the cluster up across a scheduler restart |
+| Worker `-cores` / `-ram` | clamped to the machine's real cores / RAM | Can't advertise what isn't there |
+| Hello timeout | 300 s | A new connection must send its hello (login or register) within 300 s or it is dropped. Long, because the client connects before the user types a username |
+
+Unchanged defaults: discovery port 9999, heartbeat 2 s, 3 attempts per job, cache 512 MB (`OSN_CACHE_SIZE_MB`).
+
+## Assumptions
+
+- Linux or macOS, IPv4 only, all machines on one LAN where UDP broadcast works.
+- The worker drops jobs to `nobody` only when run as root (`sudo`); otherwise jobs run as the user who started the worker.
+- One shared `nobody` user for all jobs, so `RLIMIT_NPROC` is shared by every job on a worker.
+- The scheduler must be able to read the submitted binary. A path the client can't find is forwarded and resolved on the scheduler's machine.
+- `submit` takes no program arguments (Requirements defines `submit <binary> <flags>` only).
