@@ -2,7 +2,7 @@
  * load_balance.h - Choose one worker among qualifying candidates (Sections 4D + 13).
  * Owner: Member 3.
  *
- * Final tiebreaker order (Step 11):
+ * Final tiebreaker order (step 3 of the pass, Sections 4D + 13):
  *   idle > binary cached > lowest CPU% > fewest running jobs > lowest worker id
  */
 #ifndef SCHEDULER_LOAD_BALANCE_H
