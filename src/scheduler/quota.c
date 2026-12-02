@@ -1,9 +1,9 @@
 /*
  * quota.c - Fair-share 50% rule (Section 11).  (Member 3)
  *
- * Step 8: per-user running cores, strict > 50% test (user_cores * 2 > total),
- *         and cross-pass (u1, u2) log deduplication (drops pairs only once they
- *         stop occurring, so heartbeat kicks do not spam the log).
+ * Per-user running cores, strict > 50% test (user_cores * 2 > total), and cross-pass
+ * (u1, u2) log deduplication (a pair is forgotten once it stops occurring, so heartbeat
+ * kicks do not spam the log).
  */
 #include "scheduler/quota.h"
 
