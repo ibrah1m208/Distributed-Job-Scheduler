@@ -1100,20 +1100,33 @@ static void test_step12_checkpoint_and_migrate(void)
     CHECK(job_table_get_status(jid, &status) == ERR_NONE);
     CHECK(status.has_checkpoint && status.ckpt_seq == 2 && status.ckpt_size == 10);
 
-    /* Migrate: ownership enforced, then migrates off 1001 without consuming attempt */
+    /* Migrate: ownership enforced, then the worker is asked to stop the job */
     CHECK(checkpoint_store_migrate(jid, "kaush", err, sizeof err) == ERR_NOT_OWNER);
     CHECK(checkpoint_store_migrate(jid, "lordz", err, sizeof err) == ERR_NONE);
+    CHECK(strstr(err, "Migrating Job") && strstr(err, "Worker 1001") && strstr(err, "checkpoint #2"));
     CHECK(s12_migrated_job == jid && s12_migrated_wid == 1001);
-    CHECK(job_table_get_status(jid, &status) == ERR_NONE);
-    CHECK(status.state == JOB_QUEUED && status.attempts == 0);
 
-    /* Next pass: excludes 1001 and dispatches to 1002 with checkpoint seq 2 */
+    /* Still RUNNING on 1001 until the worker confirms (SIGTERM -> last checkpoint -> stop) */
+    CHECK(job_table_get_status(jid, &status) == ERR_NONE);
+    CHECK(status.state == JOB_RUNNING && status.assigned_worker_id == 1001);
+    CHECK(checkpoint_store_migrate(jid, "lordz", err, sizeof err) == ERR_BAD_REQUEST);  /* already migrating */
+    CHECK(job_table_is_running_on(jid, 1001) && !job_table_is_running_on(jid, 1002));
+
+    /* Worker writes a final checkpoint on SIGTERM, then reports STOP_MIGRATED */
+    CHECK(checkpoint_store_put(jid, 3, "step3-final", 11) == 0);
+    job_table_on_stopped(jid, STOP_MIGRATED, "Stopped for migration", 1001);
+    CHECK(job_table_get_status(jid, &status) == ERR_NONE);
+    CHECK(status.state == JOB_QUEUED && status.attempts == 0 && status.assigned_worker_id == 0);
+    CHECK(!job_table_is_running_on(jid, 1001));
+
+    /* Next pass: excludes 1001 and dispatches to 1002 with the final checkpoint (#3) */
     atomic_store(&s4_dispatch_count, 0);
     s12_last_cp_seq = 0; s12_last_cp_len = 0;
     sched_policy_tick();
     CHECK(atomic_load(&s4_dispatch_count) == 1 && s4_dispatched_workers[0] == 1002);
-    CHECK(s12_last_cp_seq == 2 && s12_last_cp_len == 10);
-    CHECK(memcmp(s12_last_cp_data, "step2-blob", 10) == 0);
+    CHECK(s12_last_cp_seq == 3 && s12_last_cp_len == 11);
+    CHECK(memcmp(s12_last_cp_data, "step3-final", 11) == 0);
+    CHECK(job_table_is_running_on(jid, 1002));
 
     /* Fallback: migrate off 1002 when 1001 is DEAD -> falls back to 1002 */
     pthread_mutex_lock(&s4_mtx);
@@ -1121,6 +1134,7 @@ static void test_step12_checkpoint_and_migrate(void)
     s4_workers[0] = make_worker(1002, WORKER_ALIVE, 4, 4096, 0);
     pthread_mutex_unlock(&s4_mtx);
     CHECK(checkpoint_store_migrate(jid, "lordz", err, sizeof err) == ERR_NONE);
+    job_table_on_stopped(jid, STOP_MIGRATED, "Stopped for migration", 1002);
     atomic_store(&s4_dispatch_count, 0);
     sched_policy_tick();
     CHECK(atomic_load(&s4_dispatch_count) == 1 && s4_dispatched_workers[0] == 1002);
