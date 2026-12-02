@@ -1,7 +1,8 @@
 /*
  * cron.c - Recurring job templates (Section 12).  (Member 3)
  *
- * Step 10: template table (ids from 1), add / cancel / list, 1s cron_tick().
+ * Template table (ids from 1, separate from job ids), add / cancel / list, and the 1 s
+ * cron_tick() that injects a fresh job for every due template.
  */
 #include "scheduler/cron.h"
 
@@ -174,6 +175,7 @@ size_t cron_list_templates(char *out, size_t out_len)
     size_t off = 0;
     int w = snprintf(out, out_len, "%-4s %-8s %-6s %-12s %s\n",
                      "ID", "EVERY", "RUNS", "USER", "COMMAND");
+    bool any = false;
     if (w > 0)
         off = (size_t)w < out_len ? (size_t)w : out_len - 1;
 
@@ -181,15 +183,24 @@ size_t cron_list_templates(char *out, size_t out_len)
     for (cron_tmpl_t *t = g_tmpls; t && off + 1 < out_len; t = t->next) {
         if (!t->active)
             continue;
-        w = snprintf(out + off, out_len - off, "%-4u %-7us %-6u %-12s %s\n",
-                     (unsigned)t->id, (unsigned)t->interval_sec,
-                     (unsigned)t->run_count, t->user, t->spec.binary_path);
+        char every[16];
+        snprintf(every, sizeof every, "%us", (unsigned)t->interval_sec);
+        w = snprintf(out + off, out_len - off, "%-4u %-8s %-6u %-12s %s\n",
+                     (unsigned)t->id, every, (unsigned)t->run_count, t->user,
+                     t->spec.binary_path);
+        any = true;
         if (w > 0) {
             size_t add = (size_t)w;
             off += (add < out_len - off) ? add : (out_len - off - 1);
         }
     }
     pthread_mutex_unlock(&g_cron_mtx);
+
+    if (!any && off + 1 < out_len) {
+        w = snprintf(out + off, out_len - off, "(no active cron templates)\n");
+        if (w > 0)
+            off += (size_t)w < out_len - off ? (size_t)w : out_len - off - 1;
+    }
     return off;
 }
 
