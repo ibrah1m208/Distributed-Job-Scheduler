@@ -1,8 +1,8 @@
 /*
  * load_balance.c - Worker tiebreaker.  (Member 3)
  *
- * Step 5 : CPU% -> running_jobs -> worker id, with reason strings.
- * Step 11: prepend idle and cached tiers (see load_balance.h).
+ * Tiers, in order: idle > binary cached > lowest CPU% > fewest running jobs > lowest id.
+ * Each tier writes the reason string used in the "chosen over" log line.
  */
 #include "scheduler/load_balance.h"
 
