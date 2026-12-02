@@ -24,6 +24,7 @@ int telemetry_sample(pid_t pid, job_telemetry_t *t)
     uint64_t ns = (ti.pti_total_user + ti.pti_total_system) * tb.numer / tb.denom;
 
     t->rss_kb      = ti.pti_resident_size / 1024;
+    t->vm_kb       = ti.pti_virtual_size / 1024;
     t->page_faults = (uint64_t)ti.pti_faults;
     t->cpu_ms      = ns / 1000000;
     return 0;
@@ -58,11 +59,13 @@ int telemetry_sample(pid_t pid, job_telemetry_t *t)
 
     snprintf(path, sizeof path, "/proc/%d/statm", (int)pid);   /* "size resident shared ..." in pages */
     if (!(f = fopen(path, "r"))) return -1;
-    unsigned long res_pages = 0;
-    int ok = fscanf(f, "%*u %lu", &res_pages);
+    unsigned long vm_pages = 0, res_pages = 0;
+    int ok = fscanf(f, "%lu %lu", &vm_pages, &res_pages);
     fclose(f);
-    if (ok != 1) return -1;
-    t->rss_kb = (uint64_t)res_pages * (uint64_t)sysconf(_SC_PAGESIZE) / 1024u;
+    if (ok != 2) return -1;
+    uint64_t page_kb = (uint64_t)sysconf(_SC_PAGESIZE) / 1024u;
+    t->rss_kb = (uint64_t)res_pages * page_kb;
+    t->vm_kb  = (uint64_t)vm_pages * page_kb;
     return 0;
 }
 #endif
@@ -75,6 +78,7 @@ int telemetry_update(pid_t pid, job_telemetry_t *t)
     t->rss_kb = s.rss_kb;
     t->page_faults = s.page_faults;
     t->cpu_ms = s.cpu_ms;
+    t->vm_kb = s.vm_kb;
     if (s.rss_kb > t->peak_rss_kb) t->peak_rss_kb = s.rss_kb;
     return 0;
 }
