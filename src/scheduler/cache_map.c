@@ -1,7 +1,7 @@
 /*
  * cache_map.c - worker_id -> set of SHA-1 hashes (Section 13).  (Member 3)
  *
- * Step 11: thread-safe per-worker hash tracking for executable caching.
+ * Thread-safe per-worker hash tracking for executable caching.
  */
 #include "scheduler/cache_map.h"
 
