@@ -124,4 +124,5 @@ Unchanged defaults: discovery port 9999, heartbeat 2 s, 3 attempts per job, cach
 - The worker drops jobs to `nobody` only when run as root (`sudo`); otherwise jobs run as the user who started the worker.
 - One shared `nobody` user for all jobs, so `RLIMIT_NPROC` is shared by every job on a worker.
 - The scheduler must be able to read the submitted binary. A path the client can't find is forwarded and resolved on the scheduler's machine.
+- Job visibility: Requirements only limit `[Event]` messages to the job's owner. So any client can run `status`, `logs` and `crons` on any user's jobs, but only the owner (same username) can `cancel`, `migrate` or `cancel-cron` them. There are no passwords, so this owner check stops accidents, not impersonation.
 - `submit` takes no program arguments (Requirements defines `submit <binary> <flags>` only).
