@@ -135,28 +135,40 @@ static cmd_result_t cmd_submit(int fd, int argc, char **argv)
          * directory, so send an absolute path. realpath(.., NULL) mallocs a
          * buffer of the right size: no PATH_MAX needed, no overflow possible. */
         char *resolved = realpath(argv[1], NULL);
-        if (!resolved) {
-            printf("Cannot use %s: %s\n", argv[1], strerror(errno));   /* ENOENT, EACCES, ... */
+        if (!resolved && errno == ENOENT) {
+            /* Not on THIS machine. The client may run on a different laptop from the
+             * scheduler (TEST.md: any member may run a client), and the scheduler is the
+             * one that reads the file (Section 13). Send the path as typed; the scheduler
+             * resolves it against its own filesystem and logs what it used. */
+            if (strlen(argv[1]) >= PATH_MAX_LEN) {
+                printf("Binary path too long (max %d chars)\n", PATH_MAX_LEN - 1);
+                return CMD_LOCAL;
+            }
+            printf("[Client] Note: %s not found locally, letting the scheduler resolve it.\n", argv[1]);
+            memcpy(path, argv[1], strlen(argv[1]) + 1);
+        } else if (!resolved) {
+            printf("Cannot use %s: %s\n", argv[1], strerror(errno));   /* EACCES, ENOTDIR, ... */
             return CMD_LOCAL;
-        }
+        } else {
 
-        /* Must be a regular file: a directory passes realpath and access too. */
-        struct stat st;
-        int ok = 0;
-        if (stat(resolved, &st) != 0 || !S_ISREG(st.st_mode))
-            printf("Not a regular file: %s\n", resolved);
-        else if (access(resolved, R_OK) != 0)
-            printf("Cannot read %s: %s\n", resolved, strerror(errno));
-        else if (strlen(resolved) >= PATH_MAX_LEN)       /* must fit with its '\0' */
-            printf("Binary path too long (max %d chars): %s\n", PATH_MAX_LEN - 1, resolved);
-        else {
-            memcpy(path, resolved, strlen(resolved) + 1);
-            ok = 1;
-        }
+            /* Must be a regular file: a directory passes realpath and access too. */
+            struct stat st;
+            int ok = 0;
+            if (stat(resolved, &st) != 0 || !S_ISREG(st.st_mode))
+                printf("Not a regular file: %s\n", resolved);
+            else if (access(resolved, R_OK) != 0)
+                printf("Cannot read %s: %s\n", resolved, strerror(errno));
+            else if (strlen(resolved) >= PATH_MAX_LEN)       /* must fit with its '\0' */
+                printf("Binary path too long (max %d chars): %s\n", PATH_MAX_LEN - 1, resolved);
+            else {
+                memcpy(path, resolved, strlen(resolved) + 1);
+                ok = 1;
+            }
 
-        free(resolved);                          /* freed on every path */
-        if (!ok)
-            return CMD_LOCAL;
+            free(resolved);                          /* freed on every path */
+            if (!ok)
+                return CMD_LOCAL;
+        }
     } else {
         /* Bare command (e.g. "ls"): the worker runs it from PATH, nothing is
          * transferred. Check the length BEFORE copying so it's never cut off. */
