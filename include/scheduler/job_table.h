@@ -59,6 +59,7 @@ typedef struct job {
 
     struct timespec submit_time;
     struct timespec queued_since;      /* reset every time the job re-enters QUEUED (aging) */
+    uint32_t    aged_prio;             /* last effective prio logged as "aged:", 0 = none yet */
     struct timespec start_time;
     struct timespec finish_time;
 
