@@ -65,6 +65,7 @@ typedef struct job {
     /* Placement */
     uint32_t    assigned_worker_id;
     uint32_t    excluded_worker_id;    /* migration: avoid this worker if another qualifies */
+    bool        migrating;             /* MSG_JOB_MIGRATE sent, waiting for STOP_MIGRATED */
     uint32_t    held_by_prio1_job_id;  /* preemption hold (Section 10), 0 = none */
 
     /* Dependencies (Section 8) */
@@ -163,5 +164,8 @@ void job_table_on_stats(uint32_t job_id, uint64_t peak_rss_kb, uint64_t cpu_ms, 
 void job_table_on_telemetry(uint32_t job_id, uint64_t rss_kb, uint64_t peak_rss_kb,
                             uint64_t page_faults, uint64_t cpu_ms);
 void job_table_on_need_binary(uint32_t job_id, uint32_t worker_id, const char *sha1);
+
+/* true if the job is RUNNING on worker_id (checkpoints from any other worker are stale). */
+bool job_table_is_running_on(uint32_t job_id, uint32_t worker_id);
 
 #endif /* SCHEDULER_JOB_TABLE_H */
