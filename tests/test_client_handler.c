@@ -71,6 +71,8 @@ proto_err_t job_table_cancel(uint32_t job_id, const char *requested_by)
     S.cancels++; S.cancel_id = job_id; snprintf(S.cancel_by, sizeof S.cancel_by, "%s", requested_by);
     return S.cancel_ret;
 }
+void job_table_lock(void) {}
+void job_table_unlock(void) {}
 void sched_policy_kick(void) { S.kicks++; }
 size_t worker_table_format_nodes(char *buf, size_t len)
 {
@@ -114,6 +116,14 @@ size_t log_buffer_snapshot(uint32_t job_id, void *dst, size_t capacity)
     if (len > capacity) len = capacity;
     memcpy(dst, sample, len);
     return len;
+}
+
+size_t log_buffer_attach(uint32_t job_id, void *dst, size_t capacity,
+                         void (*attach)(void *arg), void *arg)
+{
+    size_t n = log_buffer_snapshot(job_id, dst, capacity);
+    if (attach) attach(arg);
+    return n;
 }
 
 proto_err_t checkpoint_store_migrate(uint32_t job_id,
@@ -336,12 +346,10 @@ int main(void)
     S.status.state = JOB_RUNNING;
     msg_logs_req_t lr = { htonl(5), 0 };
     net_send_msg(a.sv, MSG_LOGS_REQ, &lr, sizeof lr);
-    CHECK(recv_frame(a.sv, &h) == MSG_LOG_CHUNK &&
-          strstr(rbuf, "Mock job output") != NULL,
-          "logs -> retained output received");
     CHECK(recv_frame(a.sv, &h) == MSG_TEXT_RESP &&
+          strstr(rbuf, "Mock job output") != NULL &&
           strstr(rbuf, "End of logs") != NULL,
-          "logs -> end marker received");
+          "logs -> single reply with output and end marker received");
     net_send_msg(a.sv, MSG_LOGS_DETACH, NULL, 0);
     CHECK(quiet(a.sv, 100), "detach while not following -> no reply");
     net_send_msg(a.sv, 77, "zz", 2);

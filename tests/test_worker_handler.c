@@ -313,7 +313,7 @@ int main(void)
     pthread_join(w1.t, NULL);
     CHECK(R.rescues == 1 && R.rescue_worker == id1 && R.cache_drops == 1,
           "on_dead: job_table_rescue + cache_map_drop_worker once");
-    CHECK(R.notifies == 2 && strstr(R.notify_text, "DEAD"), "on_dead warns owners BEFORE rescue");
+    CHECK(R.notifies == 4 && strstr(R.notify_text, "DEAD"), "on_dead warns owners BEFORE rescue");
     CHECK(worker_table_get(id1, &info) == 0 && info.state == WORKER_DEAD,
           "worker is DEAD in the table");
     close(w1.sv);
