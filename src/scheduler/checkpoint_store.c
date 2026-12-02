@@ -1,8 +1,10 @@
 /*
  * checkpoint_store.c - Latest checkpoint per job + `migrate` (Section 14).  (Member 3)
  *
- * Step 12: mutex-protected in-memory store, put / get_info / get_copy / drop,
- *          and migrate orchestration with source-worker exclusion.
+ * Mutex-protected in-memory store of the latest checkpoint per job (put / get_info /
+ * get_copy / drop) and the `migrate` command: the scheduler asks the job's worker to stop it
+ * (SIGTERM, SIGKILL 2 s later); when the worker reports STOP_MIGRATED the job is requeued
+ * without using an attempt and its old worker is excluded from the next placement.
  *
  * Lock order: job_table_lock -> g_ckpt_mtx (never acquire job_table_lock while holding g_ckpt_mtx).
  */
@@ -14,7 +16,7 @@
 #include <string.h>
 #include <time.h>
 
-#include "scheduler/job_queue.h"
+#include "common/log.h"
 #include "scheduler/job_table.h"
 #include "scheduler/sched_hooks.h"
 
@@ -200,36 +202,56 @@ proto_err_t checkpoint_store_migrate(uint32_t job_id, const char *requested_by,
     job_t *j = job_table_find(job_id);
     if (!j) {
         job_table_unlock();
-        if (msg && msg_len) snprintf(msg, msg_len, "no such job %u", (unsigned)job_id);
+        if (msg && msg_len) snprintf(msg, msg_len, "Job %u does not exist", (unsigned)job_id);
         return ERR_NO_SUCH_JOB;
     }
     if (requested_by && strcmp(j->user, requested_by) != 0) {
         job_table_unlock();
-        if (msg && msg_len) snprintf(msg, msg_len, "not owner of job %u", (unsigned)job_id);
+        if (msg && msg_len) snprintf(msg, msg_len, "Job %u belongs to another user", (unsigned)job_id);
         return ERR_NOT_OWNER;
     }
     if (j->state != JOB_RUNNING || j->assigned_worker_id == JOB_NO_WORKER) {
         job_table_unlock();
-        if (msg && msg_len) snprintf(msg, msg_len, "job %u is not RUNNING", (unsigned)job_id);
+        if (msg && msg_len)
+            snprintf(msg, msg_len, "Job %u is not RUNNING (state %s), cannot migrate",
+                     (unsigned)job_id, job_state_str(j->state));
+        return ERR_BAD_REQUEST;
+    }
+    if (j->migrating) {
+        job_table_unlock();
+        if (msg && msg_len)
+            snprintf(msg, msg_len, "Job %u is already being migrated", (unsigned)job_id);
         return ERR_BAD_REQUEST;
     }
 
     uint32_t src_wid = j->assigned_worker_id;
-    j->excluded_worker_id = src_wid;
-    if (h->release_resources)
-        h->release_resources(src_wid, j->spec.cores, j->spec.ram_mb, j->spec.gpus);
-    j->assigned_worker_id = JOB_NO_WORKER;
+    if (!h->migrate_worker_job || h->migrate_worker_job(src_wid, job_id) != 0) {
+        job_table_unlock();
+        if (msg && msg_len)
+            snprintf(msg, msg_len, "Could not reach Worker %u to migrate Job %u",
+                     (unsigned)src_wid, (unsigned)job_id);
+        return ERR_BAD_REQUEST;
+    }
 
-    job_set_state(j, JOB_QUEUED, "migrated");
-    job_queue_push_force(j);            /* no attempt consumed */
-    sched_notify(j->user, "Job %u migrating from Worker %u.",
-                 (unsigned)job_id, (unsigned)src_wid);
+    /* The job stays RUNNING (and keeps its resources) until the worker reports STOP_MIGRATED:
+     * it gets SIGTERM, 2 s to write a last checkpoint, then SIGKILL. job_table_on_stopped()
+     * then requeues it without using an attempt and excludes this worker for the next pass. */
+    j->migrating          = true;
+    j->excluded_worker_id = src_wid;
+    log_line("SCHEDULER", "Job %u migrating off Worker %u (requested by %s)",
+             (unsigned)job_id, (unsigned)src_wid, requested_by ? requested_by : "system");
     job_table_unlock();
 
-    if (h->migrate_worker_job)
-        h->migrate_worker_job(src_wid, job_id);
-
-    if (msg && msg_len)
-        snprintf(msg, msg_len, "migration initiated for job %u", (unsigned)job_id);
+    ckpt_info_t ck;
+    if (msg && msg_len) {
+        if (checkpoint_store_get_info(job_id, &ck))
+            snprintf(msg, msg_len, "[Client] Migrating Job %u off Worker %u. "
+                     "It will resume from checkpoint #%u.",
+                     (unsigned)job_id, (unsigned)src_wid, (unsigned)ck.seq);
+        else
+            snprintf(msg, msg_len, "[Client] Migrating Job %u off Worker %u. "
+                     "No checkpoint yet, it will restart from the beginning.",
+                     (unsigned)job_id, (unsigned)src_wid);
+    }
     return ERR_NONE;
 }
