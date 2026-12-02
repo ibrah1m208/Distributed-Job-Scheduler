@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 
 /* Internal slot. `info` and `used_*` are only touched with g_lock held.
  * `fd` is written under BOTH g_lock and send_mtx, and read by senders under
@@ -461,6 +462,8 @@ int worker_table_send(uint32_t id, uint16_t type, const void *payload, uint32_t 
         return -1;
 
     int rc = (s->fd >= 0) ? net_send_msg(s->fd, type, payload, len) : -1;
+    if (rc < 0 && s->fd >= 0)
+        shutdown(s->fd, SHUT_RDWR);      /* half a frame may be on the wire: drop */
 
     pthread_mutex_unlock(&s->send_mtx);
     return rc;
@@ -475,6 +478,12 @@ int worker_table_send_seq(uint32_t id, int (*fn)(int fd, void *arg), void *arg)
         return -1;
 
     int rc = (s->fd >= 0) ? fn(s->fd, arg) : -1;
+    /* A failed / timed-out send may have left half a frame on the stream, so the
+     * connection is unusable: shut it down. The handler thread's recv() then
+     * returns 0 and the normal disconnect path (DEAD + job rescue) runs, instead
+     * of the next dispatch blocking on (or corrupting) the same socket. */
+    if (rc < 0 && s->fd >= 0)
+        shutdown(s->fd, SHUT_RDWR);
 
     pthread_mutex_unlock(&s->send_mtx);
     return rc;
