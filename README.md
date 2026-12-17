@@ -1,89 +1,154 @@
-# Job Scheduler - OSN Course Project
+# Distributed Cluster Job Scheduler & Resource Manager
 
-Developed a distributed job scheduler with 2 others for a course project on Operating Systems and Networks. The architecture consists of one central scheduler, multiple worker nodes, and multiple clients. Supports submitting and running binaries across workers with FIFO or PRIORITY scheduling, resource-aware placement (CPU cores, RAM, GPU), per-job resource isolation (`RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`), heartbeat monitoring with automatic job rescue/requeueing, cron scheduling, job dependencies, live log streaming (`logs -f`), and job migration. Built completely in C using the POSIX socket and thread (`pthread`) APIs.
+A fault-tolerant, distributed job scheduling and resource management system built in C using the POSIX socket and thread (`pthread`) APIs for an **Operating Systems and Networks (OSN)** course project.
 
----
-## Team - Operating Table
-- Saseeth Srilok Majeti
-- Mohammed Ibrahim Bin Faisal
-- Harry Aadith
----
-
-## Requirements
-
-- GCC and GNU Make
-- Patience and Faith
+The system consists of a **central scheduler**, **multiple worker nodes**, and **multiple interactive clients**—supporting resource-aware job placement, FIFO/PRIORITY scheduling, per-job sandboxed isolation, heartbeat-based failure recovery, live log streaming, cron scheduling, job dependencies, and live job migration.
 
 ---
 
-## Build
+## Table of Contents
+
+- [Architecture](#architecture)
+- [Key Features](#key-features)
+- [Team — Operating Table](#team--operating-table)
+- [Getting Started](#getting-started)
+  - [Requirements](#requirements)
+  - [Build](#build)
+  - [Run](#run)
+  - [Quick Example](#quick-example)
+- [Client Command Reference](#client-command-reference)
+- [Testing & Cleanup](#testing--cleanup)
+- [Design Choices](#design-choices)
+- [Configuration & Changed Defaults](#configuration--changed-defaults)
+- [Assumptions](#assumptions)
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    C1["Client 1"] <-->|"TCP (submit, status, logs)"| S["Central Scheduler"]
+    C2["Client 2"] <-->|"TCP (submit, status, logs)"| S
+    S <-->|"TCP (binary transfer, heartbeats, telemetry)"| W1["Worker 1<br/>(cores, RAM, GPU)"]
+    S <-->|"TCP (binary transfer, heartbeats, telemetry)"| W2["Worker 2<br/>(cores, RAM, GPU)"]
+    S -.->|"UDP Broadcast Discovery (port 9999)"| W1
+    S -.->|"UDP Broadcast Discovery (port 9999)"| W2
+```
+
+- **Central Scheduler (`scheduler`)**: Manages the job queue, worker table, SHA-1 binary cache map, cron schedules, dependency graph, and heartbeat monitoring.
+- **Worker Nodes (`worker`)**: Advertise available CPU cores, RAM, and GPUs; cache binaries locally; execute jobs in isolated workspaces; and report telemetry and logs back to the scheduler.
+- **Clients (`client`)**: Interactive CLI for submitting binaries, querying cluster/job state, streaming logs, and managing running or scheduled jobs.
+
+---
+
+## Key Features
+
+- **Scheduling & Resource Placement**
+  - Supports **FIFO** and **PRIORITY** scheduling policies.
+  - Resource-aware placement matching job requirements (`-cores`, `-ram`, `-gpu`) against worker capacity.
+  - Deterministic worker tie-breaking: `idle > binary cached > lower CPU % > fewer jobs > lower worker ID`.
+  - Preemption and load balancing support across workers.
+- **Fault Tolerance & Lifecycle**
+  - Periodic worker heartbeats with automatic `SUSPECTED` / `DEAD` detection and job rescue/requeueing (up to 3 attempts).
+  - Automatic worker reconnection across scheduler restarts.
+  - Live job migration (`migrate`) between worker nodes.
+- **Execution & Isolation**
+  - Each job runs in an isolated `/tmp/osn_job_<id>` directory with `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`, and wall-clock deadlines.
+  - Child processes automatically terminate if the parent worker exits (`PR_SET_PDEATHSIG`).
+  - SHA-1 keyed local binary cache on workers (512 MB default) to avoid redundant 64 KB-chunked TCP transfers.
+- **Observability & Control**
+  - Real-time log streaming (`logs <job_id> -f`) with `Ctrl+C` detach.
+  - Cron-based recurring jobs (`-cron`) and job dependency chains (`-after <job_id>`).
+  - Optional UDP broadcast discovery so workers can locate the scheduler without a hardcoded IP/port.
+
+---
+
+## Team — Operating Table
+
+- **Saseeth Srilok Majeti**
+- **Mohammed Ibrahim Bin Faisal**
+- **Harry Aadith**
+
+---
+
+## Getting Started
+
+### Requirements
+
+- **GCC** and **GNU Make**
+- Linux or macOS (IPv4 LAN)
+
+### Build
 
 ```shell
-# build all the executables at once
+# Build all executables (scheduler, worker, client)
 make all
 
-# build the binaries individually
+# Or build binaries individually
 make scheduler
 make worker
 make client
 ```
 
----
+### Run
 
-## Run
-
-**Step 1 - Start Scheduler**
+**1. Start the Scheduler**
 ```shell
 ./scheduler <port> <FIFO|PRIORITY> [-discovery-port <port>]
 ```
-**Step 2 - Start one (or more) worker(s)**
+
+**2. Start one or more Workers**
 ```shell
 ./worker [<scheduler-ip> <scheduler-port>] -cores <num> -ram <MB> [-gpu <num>] [-discovery-port <port>]
 ```
-**Connect a client:**
+
+**3. Connect a Client**
 ```shell
 ./client <scheduler-ip> <scheduler-port>
 ```
 
-**Example**
+### Quick Example
+
 ```shell
-# Start Scheduler
+# Terminal 1 — Start Scheduler with PRIORITY scheduling
 ./scheduler 8080 PRIORITY
+# (Optional) With custom UDP discovery port:
 # ./scheduler 8080 FIFO -discovery-port 9999
 
-
-# Start one worker
+# Terminal 2 — Start a Worker (4 cores, 2048 MB RAM)
 ./worker 127.0.0.1 8080 -cores 4 -ram 2048
 
-# Connect a Client
+# Terminal 3 — Connect a Client
 ./client 127.0.0.1 8080
-
 ```
 
 ---
 
-## Client Commands
+## Client Command Reference
 
-Once connected and logged in, the client supports the following interactive commands:
+Once connected and logged in, the client provides an interactive prompt with the following commands:
 
-- `submit <binary> [-cores <n>] [-ram <MB>] [-gpu <n>] [-prio <n>] [-timeout <s>] [-after <job_id>] [-cron "<expr>"]` — Submit a binary for execution with optional resource requirements, priority, deadline, dependency, or cron schedule.
-- `status <job_id>` — Show the current state, assigned worker, and exit status of a job.
-- `nodes` — List all connected worker nodes, their advertised resources, load, and status.
-- `logs <job_id> [-f]` — Fetch job output, or stream live logs with `-f` (press `Ctrl+C` to detach).
-- `cancel <job_id>` — Cancel a queued or running job (owner only).
-- `migrate <job_id> <worker_id>` — Migrate a job to another worker (owner only).
-- `crons` — List active cron jobs.
-- `cancel-cron <cron_id>` — Cancel a scheduled cron job (owner only).
+| Command | Description |
+|---|---|
+| `submit <binary> [-cores <n>] [-ram <MB>] [-gpu <n>] [-prio <n>] [-timeout <s>] [-after <job_id>] [-cron "<expr>"]` | Submit a binary with optional resource requirements, priority, timeout, dependency, or cron schedule. |
+| `status <job_id>` | Display current state, assigned worker, and exit status of a job. |
+| `nodes` | List all connected workers, advertised resources, current load, and health status. |
+| `logs <job_id> [-f]` | Fetch job output, or stream live logs with `-f` (`Ctrl+C` to detach). |
+| `cancel <job_id>` | Cancel a queued or running job *(owner only)*. |
+| `migrate <job_id> <worker_id>` | Migrate a job to another worker *(owner only)*. |
+| `crons` | List all active scheduled cron jobs. |
+| `cancel-cron <cron_id>` | Cancel a scheduled cron job *(owner only)*. |
 
 ---
 
-## Test
+## Testing & Cleanup
 
 ```shell
 # Run all C unit test suites
 make test
 
-# Or run individual test suites
+# Run individual test suites
 make test-core
 make test-worker-table
 make test-heartbeat
@@ -95,10 +160,6 @@ make worker
 sudo sh tests/worker/run_worker_test.sh
 ```
 
----
-
-## Clean
-
 ```shell
 # Remove all build artifacts and test binaries
 make clean
@@ -107,40 +168,41 @@ make clean
 make clean-tests
 ```
 
+---
+
 ## Design Choices
 
-- **Concurrency model: thread per connection**
-  - Each accepted socket gets its own thread. It reads the hello, then serves that worker or client for the rest of the connection.
-  - Background threads: scheduler ticker (a pass plus the cron check every 1 s, or at once when an event wakes it through a condition variable), heartbeat monitor (every 0.5 s), discovery responder (UDP).
-  - Shared state (job table, job queue, worker table, cache map, checkpoints) is guarded by mutexes. A scheduling pass picks workers under the job-table lock, then sends binaries after releasing it, so `status` and `nodes` never wait behind a transfer.
-- **Bounded job queue** of 1024. A full queue answers `QUEUE_FULL`; jobs requeued by the scheduler itself (rescue, preemption) are never dropped.
-- **Binary transfer** in 64 KB chunks over the existing TCP connection (plain `read()`/`write()`, no `sendfile()`), keyed by SHA-1 for the worker cache.
-- **Worker tiebreak**: idle > binary cached > lower CPU % > fewer jobs > lower worker ID. Every choice is logged with its reason.
-- **Duplicate usernames**: two clients with the same name both stay logged in, each on its own connection.
-- **Job isolation**: each job runs in `/tmp/osn_job_<id>` with `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC` and a wall-clock deadline, and dies with its worker (`PR_SET_PDEATHSIG`).
+- **Thread-per-connection concurrency**: Each accepted socket is handled by a dedicated `pthread` for the lifetime of the connection. Background threads manage the scheduler ticker (1 s interval + condition-variable wakeups), heartbeat monitor (0.5 s interval), and UDP discovery responder.
+- **Lock-aware scheduling**: Shared state (job table, job queue, worker table, cache map, checkpoints) is protected by mutexes. Scheduling passes select workers under the job-table lock, then release it before transferring binaries so `status` and `nodes` queries never block behind file transfers.
+- **Bounded job queue**: Capacity of `1024`. New submissions receive `QUEUE_FULL` when full; internally requeued jobs (from rescue or preemption) are never dropped.
+- **Chunked binary transfer**: Binaries are transferred in 64 KB chunks over existing TCP connections (`read()`/`write()`) and indexed by SHA-1 in the worker cache.
+- **Duplicate usernames**: Multiple clients logging in with the same username remain connected concurrently on separate connections.
 
-## Changed Defaults
+---
 
-Values that are our own pick, or differ slightly from the requirements:
+## Configuration & Changed Defaults
 
-| Setting | Value | Why |
+Values chosen or adjusted beyond baseline specifications:
+
+| Setting | Value | Rationale |
 |---|---|---|
-| Heartbeat grace | 0.5 s (SUSPECTED ~2.5 s, DEAD ~6.5 s) | A heartbeat a few ms late must not flip a healthy worker to SUSPECTED |
-| `RLIMIT_NPROC` | 64 | Suggested starting point |
-| Worker send timeout | 10 s | A stuck worker socket can't block the scheduler; the worker is dropped |
-| Client send timeout | 2 s | Same, for a client that stops reading |
-| Client reconnect | 5 attempts, then exits (~34 s) | no limit provided |
-| Worker reconnect | every 2 s, forever (after the first connect) | Keeps the cluster up across a scheduler restart |
-| Worker `-cores` / `-ram` | clamped to the machine's real cores / RAM | Can't advertise what isn't there |
-| Hello timeout | 300 s | A new connection must send its hello (login or register) within 300 s or it is dropped. Long, because the client connects before the user types a username |
+| Heartbeat grace | `0.5 s` (`SUSPECTED` ~2.5 s, `DEAD` ~6.5 s) | Prevents a slightly delayed heartbeat from falsely flagging a healthy worker |
+| `RLIMIT_NPROC` | `64` | Safe default process cap per job |
+| Worker send timeout | `10 s` | Prevents a stalled worker socket from blocking the scheduler |
+| Client send timeout | `2 s` | Prevents a non-reading client from blocking the scheduler |
+| Client reconnect | `5` attempts (~34 s), then exits | Bounded retry window for client disconnects |
+| Worker reconnect | Every `2 s`, indefinitely (after initial connect) | Keeps the cluster intact across scheduler restarts |
+| Worker `-cores` / `-ram` | Clamped to host machine hardware | Prevents advertising unavailable resources |
+| Hello timeout | `300 s` | Allows time for interactive login after TCP connection |
 
-Unchanged defaults: discovery port 9999, heartbeat 2 s, 3 attempts per job, cache 512 MB (`OSN_CACHE_SIZE_MB`).
+**Standard defaults**: UDP discovery port `9999`, heartbeat interval `2 s`, max `3` attempts per job, worker binary cache `512 MB` (`OSN_CACHE_SIZE_MB`).
+
+---
 
 ## Assumptions
 
-- Linux or macOS, IPv4 only, all machines on one LAN where UDP broadcast works.
-- The worker drops jobs to `nobody` only when run as root (`sudo`); otherwise jobs run as the user who started the worker.
-- One shared `nobody` user for all jobs, so `RLIMIT_NPROC` is shared by every job on a worker.
-- The scheduler must be able to read the submitted binary. A path the client can't find is forwarded and resolved on the scheduler's machine.
-- Job visibility: Requirements only limit `[Event]` messages to the job's owner. So any client can run `status`, `logs` and `crons` on any user's jobs, but only the owner (same username) can `cancel`, `migrate` or `cancel-cron` them. There are no passwords, so this owner check stops accidents, not impersonation.
-- `submit` takes no program arguments (Requirements defines `submit <binary> <flags>` only).
+- Target platforms are **Linux or macOS** over **IPv4** on a LAN supporting UDP broadcast.
+- Workers drop job privileges to `nobody` only when started as root (`sudo`); otherwise, jobs run under the launching user. All `nobody` jobs share `RLIMIT_NPROC`.
+- Submitted binaries must be readable by the scheduler (if a path is not found on the client, it is forwarded and resolved on the scheduler's filesystem).
+- **Job visibility**: Any connected client may inspect `status`, `logs`, and `crons`, while mutating actions (`cancel`, `migrate`, `cancel-cron`) require matching the job owner's username (lightweight ownership guard without passwords).
+- `submit` accepts `<binary> <flags>` without forwarding arbitrary program arguments.
