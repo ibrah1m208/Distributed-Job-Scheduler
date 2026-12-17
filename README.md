@@ -1,4 +1,7 @@
 # Job Scheduler - OSN Course Project
+
+Developed a distributed job scheduler with 2 others for a course project on Operating Systems and Networks. The architecture consists of one central scheduler, multiple worker nodes, and multiple clients. Supports submitting and running binaries across workers with FIFO or PRIORITY scheduling, resource-aware placement (CPU cores, RAM, GPU), per-job resource isolation (`RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`), heartbeat monitoring with automatic job rescue/requeueing, cron scheduling, job dependencies, live log streaming (`logs -f`), and job migration. Built completely in C using the POSIX socket and thread (`pthread`) APIs.
+
 ---
 ## Team - Operating Table
 - Saseeth Srilok Majeti 2025117009
@@ -56,6 +59,21 @@ make client
 ./client 127.0.0.1 8080
 
 ```
+
+---
+
+## Client Commands
+
+Once connected and logged in, the client supports the following interactive commands:
+
+- `submit <binary> [-cores <n>] [-ram <MB>] [-gpu <n>] [-prio <n>] [-timeout <s>] [-after <job_id>] [-cron "<expr>"]` — Submit a binary for execution with optional resource requirements, priority, deadline, dependency, or cron schedule.
+- `status <job_id>` — Show the current state, assigned worker, and exit status of a job.
+- `nodes` — List all connected worker nodes, their advertised resources, load, and status.
+- `logs <job_id> [-f]` — Fetch job output, or stream live logs with `-f` (press `Ctrl+C` to detach).
+- `cancel <job_id>` — Cancel a queued or running job (owner only).
+- `migrate <job_id> <worker_id>` — Migrate a job to another worker (owner only).
+- `crons` — List active cron jobs.
+- `cancel-cron <cron_id>` — Cancel a scheduled cron job (owner only).
 
 ---
 
