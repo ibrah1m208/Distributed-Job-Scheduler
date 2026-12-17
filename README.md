@@ -4,15 +4,15 @@ Developed a distributed job scheduler with 2 others for a course project on Oper
 
 ---
 ## Team - Operating Table
-- Saseeth Srilok Majeti 2025117009
-- Mohammed Ibrahim Bin Faisal 2025117012
-- Harry Aadith 2025117015
+- Saseeth Srilok Majeti
+- Mohammed Ibrahim Bin Faisal
+- Harry Aadith
 ---
 
 ## Requirements
 
 - GCC and GNU Make
-- Paitience and Faith
+- Patience and Faith
 
 ---
 
